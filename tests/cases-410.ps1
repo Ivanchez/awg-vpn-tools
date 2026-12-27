@@ -172,7 +172,7 @@ Try-T 'сброс считает и убирает правила WSL' { Wsl0; L
 
 S '7. Обрывы'
 function Out($h,$sec){ $a=(Get-Date).AddHours(-$h); [pscustomobject]@{From=$a.ToString('yyyy-MM-dd HH:mm:ss');To=$a.AddSeconds($sec).ToString('yyyy-MM-dd HH:mm:ss')} }
-Try-T 'список: новые сверху, длительность, итог за неделю' { Up; [IO.File]::WriteAllText($F.Outages,([pscustomobject]@{Last='';Open='';Checked='';List=@((Out 400 60),(Out 5 75),(Out 1 11))}|ConvertTo-Json -Depth 4)); Show-Outages; $r=@($global:screen -match '^  \d\d\.\d\d \d\d:'); $r.Count -eq 3 -and $r[0] -match '11 с$' -and $r[2] -match '1 мин 0 с$' -and (Has 'За 7 дней: 2, всего без связи 1 мин 26 с') -and (Get-OutageCount) -eq 2 }
+Try-T 'список: новые сверху, длительность, итог за неделю' { Up; [IO.File]::WriteAllText($F.Outages,([pscustomobject]@{Last='';Open='';Checked='';List=@((Out 400 60),(Out 5 75),(Out 1 11))}|ConvertTo-Json -Depth 4)); Show-Outages; $r=@($global:screen -match '^  \d\d\.\d\d \d\d:'); $r.Count -eq 3 -and $r[0] -match '11 с +\?$' -and $r[2] -match '1 мин 0 с +\?$' -and (Has 'За 7 дней: 2, всего без связи 1 мин 26 с') -and (Get-OutageCount) -eq 2 }
 Try-T 'обрывов нет - так и сказано' { Up; Show-Outages; (Has 'Обрывов не записано') -and (Get-OutageCount) -eq 0 }
 Try-T 'в полной проверке - отсылка к списку' { Up; [IO.File]::WriteAllText($F.Outages,([pscustomobject]@{Last='';Open='';Checked='';List=@((Out 5 75))}|ConvertTo-Json -Depth 4)); (Get-OutageText) -match 'Все - 7-10' }
 

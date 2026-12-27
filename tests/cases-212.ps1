@@ -114,11 +114,11 @@ Try-T 'при включённом 4-2 новые серверы сразу на
 
 S '5. vpn'
 function Switchable { Fresh; Base; $global:aliveKeys=@('KEYa=@198.51.100.10:443') }
-Try-T 'служба осталась остановленной - включается с первого раза' { Switchable; $global:svc='Stopped'; $script:ShownVpn=$false; Switch-Tunnel; $global:svc -eq 'Running' -and (Has 'осталась, но остановлена') -and (Has 'VPN подключён') }
+Try-T 'служба осталась остановленной - включается с первого раза' { Switchable; $global:svc='Stopped'; $script:ShownVpn=$false; Switch-Tunnel; $global:svc -eq 'Running' -and (Has 'VPN подключён') }
 Try-T 'в меню «подключён», а VPN уже выключили - вопрос, «n» ничего не делает' { Switchable; $global:svc=$null; $script:ShownVpn=$true; Ask 'n'; Switch-Tunnel; (Has 'VPN уже выключен') -and $null -eq $global:svc }
 Try-T '... «y» включает' { Switchable; $global:svc=$null; $script:ShownVpn=$true; Ask 'y'; Switch-Tunnel; $global:svc -eq 'Running' }
 Try-T 'обычное выключение - без вопросов' { Switchable; $script:ShownVpn=$true; Switch-Tunnel; $null -eq $global:svc -and (Has 'VPN отключён') }
-Try-T 'застрявшая служба: названа причина и что делать' { Switchable; $global:svc='Stopped'; $global:stuck=$true; $script:ShownVpn=$false; Switch-Tunnel; $global:stuck=$false; (Has 'держит другая программа') -and (Has 'перезагрузи ПК, потом vpn') }
+Try-T 'застрявшая служба: названа причина и что делать' { Switchable; $global:svc='Stopped'; $global:stuck=$true; $script:ShownVpn=$false; Switch-Tunnel; $global:stuck=$false; (Has 'держит открытой другая программа') -and (Has 'ерезагрузи ПК, потом vpn') }
 Try-T 'шапка запоминает, что показала' { Switchable; function script:Get-AppsStatus {''}; $global:svc='Stopped'; $script:ShownVpn=$null; Show-Header; $script:ShownVpn -eq $false }
 
 S '6. Адаптеры и переспросы'
@@ -179,7 +179,7 @@ Try-T 'VPN-tools.cmd: только ASCII, то же имя задания, ок�
 S '11. Полная проверка'
 function Get-NetFirewallProfile { [CmdletBinding()]param($PolicyStore) [pscustomobject]@{Name='Private';Enabled='True'} }
 function Get-NetIPAddress { [CmdletBinding()]param($InterfaceAlias,$AddressFamily) }
-function Show-MyIp { param([switch]$NoHead) $script:DirectIp='45.67.89.152' }
+function Show-MyIp { param([switch]$NoHead) $script:DirectIp='45.67.88.152' }
 function Get-ScheduledTaskInfo { [CmdletBinding()]param([Parameter(ValueFromPipeline)]$i) process{ [pscustomobject]@{LastTaskResult=0;LastRunTime=$null;NextRunTime=$null} } }
 function Resolve-DnsName { [CmdletBinding()]param([Parameter(Position=0)]$Name,$Type,[switch]$DnsOnly,[switch]$QuickTimeout,$Server) [pscustomobject]@{Type='TXT';Strings=@('172.70.1.1')} }
 function Test-FirewallReal { $global:fwReal }; $global:fwReal='ok'

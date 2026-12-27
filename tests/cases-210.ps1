@@ -54,18 +54,18 @@ Try-T '6 целиком: последняя строка - итог' { Reset-All
 
 S '4. Меню'
 function P($t,$path){ $r=Split-MenuInput $t $path; "$($r.Section)|$($r.Item)|$($r.Answer)" }
-$global:did=@(); function Show-Menu { param($Title,$Items,$Intro,[switch]$Main,$Path) if($global:ended){return}; $global:did+="экран:$(if($Path){$Path}else{'главное'})" }
+$global:did=@(); function Show-Menu { param($Title,$Items,$Intro,[switch]$Main,$Path,[switch]$HeadOnly) if($global:ended){return}; $global:did+="$(if($HeadOnly){"шапка"}else{"экран"}):$(if($Path){$Path}else{'главное'})" }
 $global:lines=[Collections.Queue]::new(); function Read-MenuLine($p){ if(-not $global:lines.Count){$global:ended=$true;throw 'конец ввода'}; $global:lines.Dequeue() }
 function Invoke-ApplyTunnel{$global:did+='2-9'}; function Invoke-ApplyLists{$global:did+='2-9'}; function Edit-UserFile($p){$global:did+='файл'}
 $realFull=${function:Invoke-FullCheck}; function Invoke-FullCheck{$global:did+='проверка'}
 function Go([string[]]$l){ $global:ended=$false; $global:did=@(); $script:Jump=$null; $global:screen.Clear(); $global:lines.Clear(); $l|%{$global:lines.Enqueue($_)}; try{Invoke-Menu 'Главное' $MenuMain 'main' -Main}catch{}; $global:did -join ' ' }
 Reset-All
-Try-T 'в разделе 4 стёр «4-», ввёл 3 - полная проверка' { (Go '4','3') -eq 'экран:главное экран:4 проверка экран:4' }
-Try-T 'пункт другого раздела: выполнен, остаёмся в своём' { (Go '4','2-5-2') -eq 'экран:главное экран:4 файл экран:4' }
-Try-T 'стёр «4-», ввёл 2 - раздел 2; 0 - назад; из главного 2-5-2 - пункт' { (Go '4','2') -eq 'экран:главное экран:4 экран:2' -and (Go '4','0') -eq 'экран:главное экран:4 экран:главное' -and (Go '2-5-2') -eq 'экран:главное файл экран:главное' }
-Try-T '2-9-n и 2-9-т: ничего не выполняется' { (Go '4','2-9-n') -eq 'экран:главное экран:4 экран:4' -and (Has 'отменено') -and (Go '4','2-9-т') -eq 'экран:главное экран:4 экран:4' -and (Go '2-9-n') -notmatch '2-9' }
-Try-T '2-9-y выполняется' { (Go '4','2-9-y') -eq 'экран:главное экран:4 2-9 экран:4' }
-Try-T 'стёр «4-», ввёл 5-y: у раздела ответа нет, ничего не выполняется' { (Go '4','5-y') -eq 'экран:главное экран:4 экран:4' -and (Has 'нет такого пункта') }
+Try-T 'в разделе 4 стёр «4-», ввёл 3 - полная проверка' { (Go '4','3') -eq 'экран:главное экран:4 проверка' }
+Try-T 'пункт другого раздела: выполнен, остаёмся в своём' { (Go '4','2-5-2') -eq 'экран:главное экран:4 файл шапка:4' }
+Try-T 'стёр «4-», ввёл 2 - раздел 2; 0 - назад; из главного 2-5-2 - пункт' { (Go '4','2') -eq 'экран:главное экран:4 экран:2' -and (Go '4','0') -eq 'экран:главное экран:4 экран:главное' -and (Go '2-5-2') -eq 'экран:главное файл шапка:главное' }
+Try-T '2-9-n и 2-9-т: ничего не выполняется' { (Go '4','2-9-n') -eq 'экран:главное экран:4' -and (Has 'отменено') -and (Go '4','2-9-т') -eq 'экран:главное экран:4' -and (Go '2-9-n') -notmatch '2-9' }
+Try-T '2-9-y выполняется' { (Go '4','2-9-y') -eq 'экран:главное экран:4 2-9 шапка:4' }
+Try-T 'стёр «4-», ввёл 5-y: у раздела ответа нет, ничего не выполняется' { (Go '4','5-y') -eq 'экран:главное экран:4' -and (Has 'нет такого пункта') }
 Try-T '«4-h» и «4-с» в разделе - по-прежнему справка и очистка' { $global:h=0; $script:cl=0; function script:Show-Help($x){$global:h++}; function script:Clear-Host{$global:h+=10}; [void](Go '4','4-h','4-с'); $global:h -eq 11 -and -not (Has 'Нет такого') }
 Try-T 'набрал 2-5 из главного меню - видно раздел и что меняется' { [void](Go '2-5'); (Has '>>> 2-5 Сайты: Мои сайты в Блокноте') -and (Has 'По одному на строку') }
 Try-T 'пояснение есть у каждого пункта, до 3 строк и до 100 знаков' { $bad=@(); foreach($k in $Submenus.Keys){ foreach($i in $Submenus[$k].Items){ $n=@($ItemNotes["$k-$($i[0])"]|?{$_}); if($n.Count -lt 1 -or $n.Count -gt 3 -or @($n|?{$_.Length -gt 112}).Count){$bad+="$k-$($i[0])"} } }; foreach($k in '0-1','0-3','0-6'){ if(-not $ItemNotes[$k]){$bad+=$k} }; if($bad.Count){throw ($bad -join ' ')}; $true }

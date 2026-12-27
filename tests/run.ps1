@@ -72,6 +72,8 @@ $global:svc=$null; $global:stuck=$false; $global:hang=$false; $global:aliveKeys=
 $realInvoke=${function:Invoke-Awg}; $realStatus=${function:Read-AwgStatus}; $realPublish=${function:Publish-ToAwgStore}
 function Get-TunnelService { if($global:svc){[pscustomobject]@{Status=$global:svc}} }
 function Test-TunnelDeletePending { $global:stuck }
+function Stop-TunnelSvc($sec){ if(-not $global:svc -or $global:svc -eq 'Stopped'){return $true}; $global:ops+='awg /uninstalltunnelservice'; if($global:hang){return $false}; $global:svc=$(if($global:stuck){'Stopped'}else{$null}); $true }
+function Update-AwgWindow {}; function Stop-AwgManager { $false }; function Set-TunnelAuto($on){}
 function Invoke-Awg($x){ $global:ops+="awg $($x[0])"; if($x[0] -match 'uninstall'){ if(-not $global:stuck -and -not $global:hang){$global:svc=$null}; return $(if($global:hang){-1}else{0}) } else { $global:svc='Running'; $global:run=[IO.File]::ReadAllText($F.Current); return 0 } }
 function Publish-ToAwgStore { $null }
 function RunKey { if($global:run -match 'PrivateKey = (\S+)'){$k=$Matches[1]}; if($global:run -match 'Endpoint = (\S+)'){$e=$Matches[1]}; "$k@$e" }

@@ -1,7 +1,7 @@
-Тесты VPN-tools 4.1 для PowerShell 7 в Linux. На Windows не запускать: они рассчитаны на Linux и заглушки.
+Тесты VPN-tools 4.2 для PowerShell 7 в Linux. На Windows не запускать: они рассчитаны на Linux и заглушки.
 Брандмауэр, Планировщик, адаптеры, WSL и туннель - заглушки в памяти. Все имена и адреса выдуманы.
 
-  pwsh -NoProfile -File run.ps1 -Src ../vpn-tools.ps1 -Cases cases-410.ps1
+  pwsh -NoProfile -File run.ps1 -Src ../vpn-tools.ps1 -Cases cases-420.ps1
 
   cases.ps1            расчёты, применение списков, замок, предельное время
   cases-start.ps1      запуск, шапка, полная проверка, сброс
@@ -17,6 +17,7 @@
   cases-300.ps1        очередь команд, проверка сайта, адреса сервера, присмотр, автообновление, мастер
   cases-400.ps1        меню и шапка, паузы, мои сайты, VPN без перезапуска, второй туннель, нет интернета, перенос списков, README
   cases-410.ps1        hosts, опрос DNS пачкой, замена молчащих сайтов, WSL, список обрывов, файлы для публикации
+  cases-420.ps1        служба туннеля без удаления, адрес сервера, 1-y, 7-10-y, печать меню, поиск в списках
 
   pwsh -NoProfile -File syntax.ps1 -Src ../vpn-tools.ps1 -Analyzer <путь к PSScriptAnalyzer.psd1>
 

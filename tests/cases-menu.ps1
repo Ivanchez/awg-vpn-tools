@@ -21,19 +21,19 @@ T 'стрелки не портят строку' ((K '4-' @('LeftArrow','UpArro
 T 'просто Enter' ((K '4-' @('Enter')) -eq '4-')
 S 'Переходы между разделами'
 Reset-All; $script:SnapLogged=$true
-$global:did=@(); function Show-Menu { param($Title,$Items,$Intro,[switch]$Main,$Path) if($global:ended){return}; $global:did+="экран:$(if($Path){$Path}else{'главное'})" }
+$global:did=@(); function Show-Menu { param($Title,$Items,$Intro,[switch]$Main,$Path,[switch]$HeadOnly) if($global:ended){return}; $global:did+="$(if($HeadOnly){"шапка"}else{"экран"}):$(if($Path){$Path}else{'главное'})" }
 $global:lines=[Collections.Queue]::new(); function Read-MenuLine($p){ if(-not $global:lines.Count){$global:ended=$true;throw 'конец ввода'}; $global:lines.Dequeue() }
 function Invoke-ApplyLists{$global:did+='2-9'}; function Set-WorkMode{$global:did+='4-8'}; function Import-AwgConf{$global:did+='4-1'}; function Invoke-FullCheck{$global:did+='3'}; function Show-MyIp{$global:did+='7-3'}
 function Switch-StopRules{$global:did+="2-7:$($script:PreChoice)"}
 function Go([string[]]$l,[string[]]$a){ $global:ended=$false; $global:did=@(); $script:Jump=''; $global:answers.Clear(); $a|?{$_}|%{$global:answers.Enqueue($_)}; $global:lines.Clear(); $l|%{$global:lines.Enqueue($_)}; try{Invoke-Menu 'Главное' $MenuMain 'main' -Main}catch{}; $global:did -join ' ' }
-$w=Go '4','2-9'; T 'из раздела 4 пункт другого раздела: выполнен, остаёмся в 4' ($w -eq 'экран:главное экран:4 2-9 экран:4') $w
-$w=Go '4','4-8','4-0'; T 'пункт раздела и назад' ($w -eq 'экран:главное экран:4 4-8 экран:4 экран:главное') $w
-$w=Go '4','9-1','4-8'; T 'нет раздела: остаёмся в 4' ($w -eq 'экран:главное экран:4 экран:4 4-8 экран:4') $w
+$w=Go '4','2-9'; T 'из раздела 4 пункт другого раздела: выполнен, остаёмся в 4' ($w -eq 'экран:главное экран:4 2-9 шапка:4') $w
+$w=Go '4','4-8','4-0'; T 'пункт раздела и назад' ($w -eq 'экран:главное экран:4 4-8 шапка:4 экран:главное') $w
+$w=Go '4','9-1','4-8'; T 'нет раздела: остаёмся в 4' ($w -eq 'экран:главное экран:4 4-8 шапка:4') $w
 $w=Go '4','2'; T 'стёр «4-», набрал 2 - раздел 2, минуя главное меню' ($w -eq 'экран:главное экран:4 экран:2') $w
-$w=Go '4','3'; T 'стёр «4-», набрал 3 - «Проверить всё», остаёмся в 4' ($w -eq 'экран:главное экран:4 3 экран:4') $w
-$w=Go '2-9'; T 'пункт раздела из главного меню: остаёмся в главном' ($w -eq 'экран:главное 2-9 экран:главное') $w
-$w=Go '2','2-7-3','2-4-8'; T 'забыл стереть «2-»: 2-4-8 - пункт 4-8' ($w -eq 'экран:главное экран:2 2-7:3 экран:2 4-8 экран:2') $w
-W $F.Settings '{"Mode":"stoponly"}'; $w=Go '4','4-1','vpn'; T 'скрытый пункт: отказ, остаёмся' ($w -eq 'экран:главное экран:4 экран:4 экран:4') $w
+$w=Go '4','3'; T 'стёр «4-», набрал 3 - «Проверить всё», остаёмся в 4' ($w -eq 'экран:главное экран:4 3') $w
+$w=Go '2-9'; T 'пункт раздела из главного меню: остаёмся в главном' ($w -eq 'экран:главное 2-9 шапка:главное') $w
+$w=Go '2','2-7-3','2-4-8'; T 'забыл стереть «2-»: 2-4-8 - пункт 4-8' ($w -eq 'экран:главное экран:2 2-7:3 шапка:2 4-8 шапка:2') $w
+W $F.Settings '{"Mode":"stoponly"}'; $w=Go '4','4-1','vpn'; T 'скрытый пункт: отказ, остаёмся' ($w -eq 'экран:главное экран:4') $w
 S 'Хранилище AmneziaWG'
 Reset-All; $global:svcM='Running'
 function Get-Service { [CmdletBinding()]param($Name) if($Name -eq 'AmneziaWGManager'){[pscustomobject]@{Status='Running'}} }

@@ -8,19 +8,19 @@ function Get-NetIPAddress{}
 $script:SnapLogged=$true
 
 S '1. vpn из подменю'
-$global:did=@(); function Show-Menu { param($Title,$Items,$Intro,[switch]$Main,$Path) if($global:ended){return}; $global:did+="экран:$(if($Path){$Path}else{'главное'})" }
+$global:did=@(); function Show-Menu { param($Title,$Items,$Intro,[switch]$Main,$Path,[switch]$HeadOnly) if($global:ended){return}; $global:did+="$(if($HeadOnly){"шапка"}else{"экран"}):$(if($Path){$Path}else{'главное'})" }
 $global:lines=[Collections.Queue]::new(); function Read-MenuLine($p){ if(-not $global:lines.Count){$global:ended=$true;throw 'конец ввода'}; $global:lines.Dequeue() }
 function Switch-Tunnel{$global:did+='VPN'}; function Invoke-FullCheck{$global:did+='проверка'}
 function Go([string[]]$l){ $global:ended=$false; $global:did=@(); $script:Jump=$null; $global:lines.Clear(); $l|%{$global:lines.Enqueue($_)}; try{Invoke-Menu 'Главное' $MenuMain 'main' -Main}catch{}; $global:did -join ' ' }
 Reset-All
-Try-T 'vpn в разделе 7: VPN переключён, остаёмся в 7' { (Go '7','vpn') -eq 'экран:главное экран:7 VPN экран:7' }
-Try-T 'с приставкой «7-0-1» то же самое' { (Go '7','7-0-1') -eq 'экран:главное экран:7 VPN экран:7' }
-Try-T '3 запускает проверку, не выходя' { (Go '4','3') -eq 'экран:главное экран:4 проверка экран:4' }
-Try-T '0-2 открывает раздел 2, 0-3 - проверка' { (Go '7','0-2') -eq 'экран:главное экран:7 экран:2' -and (Go '7','0-3') -eq 'экран:главное экран:7 проверка экран:7' }
+Try-T 'vpn в разделе 7: VPN переключён, остаёмся в 7' { (Go '7','vpn') -eq 'экран:главное экран:7 VPN шапка:7' }
+Try-T 'с приставкой «7-0-1» то же самое' { (Go '7','7-0-1') -eq 'экран:главное экран:7 VPN шапка:7' }
+Try-T '3 запускает проверку, не выходя' { (Go '4','3') -eq 'экран:главное экран:4 проверка' }
+Try-T '0-2 открывает раздел 2, 0-3 - проверка' { (Go '7','0-2') -eq 'экран:главное экран:7 экран:2' -and (Go '7','0-3') -eq 'экран:главное экран:7 проверка' }
 Try-T '«0» по-прежнему назад' { (Go '7','0') -eq 'экран:главное экран:7 экран:главное' }
-Try-T '«vpn» в главном меню = пункт 1' { (Go 'vpn') -eq 'экран:главное VPN экран:главное' }
+Try-T '«vpn» в главном меню = пункт 1' { (Go 'vpn') -eq 'экран:главное VPN шапка:главное' }
 W $F.Settings '{"Mode":"stoponly"}'
-Try-T 'в режиме «только стоп-лист» vpn отклоняется' { (Go '7','vpn') -eq 'экран:главное экран:7 экран:7' -and (Has 'скрыт') }
+Try-T 'в режиме «только стоп-лист» vpn отклоняется' { (Go '7','vpn') -eq 'экран:главное экран:7' -and (Has 'скрыт') }
 
 S '2. Порядок исправления прав'
 Reset-All; $env:ProgramFiles=Split-Path $dir -Parent

@@ -69,9 +69,9 @@ Try-T 'принтер в «белой» подсети доступен, сос�
 Try-T 'слишком широкая подсеть не открывается' { [void](Remove-Lockdown); $global:len=8; [void](Enable-Lockdown @('1.2.3.4')); $r=@($global:fw|?{$_.DisplayName -eq $RuleLockdown})[0].RemoteAddress; [void](Remove-Lockdown); InList $r '45.67.89.19' }
 
 S '6. Замечания'
-Try-T 'подсеть своя - замечание; чужая - «делать ничего не нужно»; IP неизвестен - честно' { $script:CheckNotes=[Collections.Generic.List[string]]::new(); Show-SubnetLeak '45.67.89.0/24' '45.67.89.152'; $a=$script:CheckNotes.Count; Show-SubnetLeak '91.92.93.0/24' '45.67.89.152'; $b=$script:CheckNotes.Count; $c=Has 'не твой адрес'; Show-SubnetLeak '91.92.93.0/24' ''; $a -eq 1 -and $b -eq 1 -and $c -and (Has 'не проверить') }
+Try-T 'подсеть своя - замечание; чужая - «делать ничего не нужно»; IP неизвестен - честно' { $script:CheckNotes=[Collections.Generic.List[string]]::new(); Show-SubnetLeak '45.67.88.0/24' '45.67.88.152'; $a=$script:CheckNotes.Count; Show-SubnetLeak '91.92.93.0/24' '45.67.88.152'; $b=$script:CheckNotes.Count; $c=Has 'не твой адрес'; Show-SubnetLeak '91.92.93.0/24' ''; $a -eq 1 -and $b -eq 1 -and $c -and (Has 'не проверить') }
 function Get-NetFirewallProfile { [pscustomobject]@{Name='Private';Enabled='True'} }
-function Show-MyIp { param([switch]$NoHead) $script:DirectIp='45.67.89.152' }; function Read-AwgStatus { [pscustomobject]@{Up=$false;HandshakeAge=$null;Rx=0;Tx=0;Endpoint=$null} }
+function Show-MyIp { param([switch]$NoHead) $script:DirectIp='45.67.88.152' }; function Read-AwgStatus { [pscustomobject]@{Up=$false;HandshakeAge=$null;Rx=0;Tx=0;Endpoint=$null} }
 function Get-DnsClientDohServerAddress { [CmdletBinding()]param($ServerAddress) [pscustomobject]@{AllowFallbackToUdp=$false} }
 function Get-ScheduledTaskInfo { [CmdletBinding()]param([Parameter(ValueFromPipeline)]$i) process{ [pscustomobject]@{LastTaskResult=1;LastRunTime=[datetime]'2026-12-24 16:03';NextRunTime=$null} } }
 function Resolve-DnsName { [CmdletBinding()]param([Parameter(Position=0)]$Name,$Type,[switch]$DnsOnly,[switch]$QuickTimeout,$Server) if($global:dnsDead){throw 'нет сети'}; [pscustomobject]@{Type='TXT';Strings=@('172.70.1.1')}; [pscustomobject]@{Type='TXT';Strings=@('edns0-client-subnet 91.92.93.0/24')} }
