@@ -4,6 +4,7 @@ function Load([string[]]$names){ foreach($d in $ast.FindAll({param($a) $a -is [M
 function Has($rx){ [bool]($global:screen -match $rx) }
 function Try-T($name,[scriptblock]$b){ try { $r=& $b; T $name ([bool]($r|Select-Object -Last 1)) } catch { T $name $false "$_" } }
 function icacls.exe {}
+function Get-Me { [pscustomobject]@{Name='PC\User';User=[pscustomobject]@{Value='S-1-5-21-1'}} }
 
 S '1. Ответ прямо в меню'
 function P($t,$path){ $r=Split-MenuInput $t $path; "$($r.Id)|$($r.Choice)|$($r.Answer)" }

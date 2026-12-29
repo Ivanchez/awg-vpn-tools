@@ -13,13 +13,28 @@
                             (так его запускает задание при входе в Windows, от SYSTEM)
   Присмотр за VPN:          powershell -ExecutionPolicy Bypass -File vpn-tools.ps1 -WatchTunnel
                             (так его раз в 10 минут запускает задание, от SYSTEM: новый адрес сервера, обрывы, конец паузы)
+  Для других скриптов:      VPN-tools.cmd on, off, off 10, restart, status - или просто vpn on, если включён 4-11
 
   Стоп-лист    - адреса, которые НИКОГДА не ходят напрямую (правила брандмауэра на физических адаптерах).
   Туннель-лист - адреса, которые идут в туннель AmneziaWG (строка AllowedIPs в конфиге).
 #>
-param([switch]$Auto, [switch]$Retry, [switch]$SyncAdapters, [switch]$CheckTunnel, [switch]$WatchTunnel)
+param([switch]$Auto, [switch]$Retry, [switch]$SyncAdapters, [switch]$CheckTunnel, [switch]$WatchTunnel, [string]$VpnCommand)
 
-$Version = '4.2 (2026-12-27)'      # увеличивать при каждой правке
+$Version = '4.3.2 (2026-12-30)'      # увеличивать при каждой правке
+
+# Пути Windows - у самой Windows, а не из переменных среды: их может поменять любая программа без прав администратора.
+# Эта строка - до первой команды: по PSModulePath уже первая команда ищет свой модуль
+$env:PSModulePath = "$PSHOME\Modules"
+if ($ExecutionContext.SessionState.LanguageMode -ne 'FullLanguage') {
+    Write-Host '  Политика этого ПК разрешает PowerShell только простые команды, VPN-tools здесь не заработает. Спроси администратора организации.' -ForegroundColor Yellow
+    if (-not ($Auto -or $SyncAdapters -or $CheckTunnel -or $WatchTunnel -or $VpnCommand)) { Read-Host '  Enter - закрыть' | Out-Null }
+    exit 1
+}
+$Sys32 = [Environment]::SystemDirectory
+$env:windir = [Environment]::GetFolderPath('Windows'); $env:SystemRoot = $env:windir
+$env:ProgramFiles = [Environment]::GetFolderPath('ProgramFiles')
+$env:PATH = "$Sys32;$env:windir;$Sys32\Wbem;$Sys32\WindowsPowerShell\v1.0"
+$env:PSModulePath += ";$Sys32\WindowsPowerShell\v1.0\Modules"      # для PowerShell 7: сетевые модули лежат только здесь
 
 # ================= НАСТРОЙКИ =================
 $Root          = $PSScriptRoot
@@ -29,6 +44,7 @@ $ImportDir     = Join-Path $DataDir 'import'          # сюда кладёшь 
 $LogDir        = Join-Path $Root 'logs'
 $LogFile       = Join-Path $LogDir 'vpn-tools.log'
 $AwgExe        = Join-Path $env:ProgramFiles 'AmneziaWG\amneziawg.exe'
+$PsExe         = Join-Path $Sys32 'WindowsPowerShell\v1.0\powershell.exe'
 $AwgStoreDir   = Join-Path $env:ProgramFiles 'AmneziaWG\Data\Configurations'   # туннели, которые видит окно AmneziaWG
 $TunnelName    = 'vpntools'                           # имя туннеля = имя файла конфига = имя адаптера
 $StopGroup     = 'VPN-tools: стоп-лист'
@@ -42,7 +58,6 @@ $RuleNamesProbe = 'VPN-tools - проверка имён'             # живё
 $ChunkSize     = 500                                  # адресов в одном правиле брандмауэра
 $AllowedPerLine = 100                                 # адресов в одной строке AllowedIPs
 $TunnelPattern = 'Wintun|WireGuard|Amnezia|TAP-Windows|OpenVPN|Loopback'
-$Adapters      = @()                                  # пусто = все физические адаптеры; или @('Ethernet','Wi-Fi')
 $DohServers    = @(
     @{ Ip = '9.9.9.9';         Tpl = 'https://dns.quad9.net/dns-query' },
     @{ Ip = '149.112.112.112'; Tpl = 'https://dns.quad9.net/dns-query'; Reserve = $true },
@@ -94,10 +109,10 @@ $GuardTaskName = 'Страховка - снять аварийную блоки�
 $AdapterTaskName = 'Адаптеры под защитой'             # по событию «сеть подключена» (от SYSTEM)
 $TunnelTaskName = 'VPN после входа'                   # при входе в Windows: сменился IP сервера - переподключить (от SYSTEM)
 $WatchTaskName = 'Присмотр за VPN'                    # раз в 10 минут: новый адрес сервера, обрывы, запасной возврат после паузы (от SYSTEM)
-$WatchTaskOld  = 'Обрывы VPN в журнал'                # так оно называлось в 2.12
 $WatchMinutes  = 10
 $RetryTaskName = 'Повтор обновления'                  # автообновление не вышло - ещё раз через час, до трёх раз
 $PauseTaskName = 'Конец паузы'                        # защита или шифрованный DNS выключены на время: вернуть минута в минуту
+$VpnTaskName   = 'Команда vpn'                        # 4-11: vpn on и vpn off из окна без прав администратора (от SYSTEM)
 $OpenTaskName  = 'Open VPN-tools'                     # открыть окно без вопроса UAC (4-9); латиницей - его вызывает VPN-tools.cmd
 $PcName        = "$env:COMPUTERNAME"                    # видно в первой строке и в отчёте: где запускали
 $AuditGuid     = '{0CCE9226-69AE-11D9-BED3-505054503030}'    # аудит «Подключение платформы фильтрации» (4-4-2)
@@ -140,13 +155,14 @@ $F = @{
 $TunnelService = "AmneziaWGTunnel`$$TunnelName"
 $Utf8NoBom = New-Object System.Text.UTF8Encoding $false
 # Кто пишет в журнал: окно, автообновление или фоновое задание. Номер процесса различает два окна
-$LogWho = "$(if ($Auto) { 'авто' } elseif ($SyncAdapters) { 'адаптеры' } elseif ($CheckTunnel) { 'вход' } elseif ($WatchTunnel) { 'присмотр' } else { 'окно' }) $PID"
+$LogWho = "$(if ($Auto) { 'авто' } elseif ($SyncAdapters) { 'адаптеры' } elseif ($CheckTunnel) { 'вход' } elseif ($WatchTunnel) { 'присмотр' } elseif ($VpnCommand) { 'команда' } else { 'окно' }) $PID"
 
 # ---------------- права администратора ----------------
 $principal = New-Object Security.Principal.WindowsPrincipal([Security.Principal.WindowsIdentity]::GetCurrent())
-if (-not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
+$IsAdmin = $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+if (-not $IsAdmin -and -not $VpnCommand) {               # команде vpn права нужны не всегда, она разберётся сама
     if ($Auto -or $SyncAdapters -or $CheckTunnel -or $WatchTunnel) { exit 5 }
-    Start-Process powershell.exe -Verb RunAs -ArgumentList "-NoProfile -ExecutionPolicy Bypass -File `"$PSCommandPath`""
+    Start-Process $PsExe -Verb RunAs -ArgumentList "-NoProfile -ExecutionPolicy Bypass -File `"$PSCommandPath`""
     exit
 }
 
@@ -194,8 +210,9 @@ function Write-Log ([string]$Level, [string]$Msg) {
 function Write-Ok   ($m) { Write-Host "  [OK] $m" -ForegroundColor Green;  Write-Log 'OK' $m }
 # Что случилось за один шаг очереди (5-1-y,2,...): по этому составляется её итог. $null - очередь не идёт
 $script:PlanStep = $null
+$script:ErrCount = 0                                  # сколько было ошибок: фоновое задание с ошибкой кончается кодом 1
 function Write-Warn ($m) { Write-Host "  [!]  $m" -ForegroundColor Yellow; Write-Log 'WARN' $m; if ($script:PlanStep) { $script:PlanStep.Warn += "$m" } }
-function Write-Err  ($m) { $m = "$m".Trim(); Write-Host "  [X]  $m" -ForegroundColor Red; Write-Log 'ERROR' $m; if ($script:PlanStep) { $script:PlanStep.Err += "$m" } }
+function Write-Err  ($m) { $m = "$m".Trim(); $script:ErrCount++; Write-Host "  [X]  $m" -ForegroundColor Red; Write-Log 'ERROR' $m; if ($script:PlanStep) { $script:PlanStep.Err += "$m" } }
 function Write-Info ($m) { Write-Host "       $m" }
 
 # Ошибка: коротко на экран, подробно в журнал
@@ -215,10 +232,8 @@ function Write-ErrDetail ([string]$Context, $E) {
     Write-Log 'DETAIL' ($d -join '; ')
 }
 # Итог проверки одной заметной строкой: ok - зелёная, info - голубая, warn - жёлтая, bad - белым по красному
-# $LogText - что писать в журнал вместо $Text (в нём могут быть домены)
-function Write-Verdict ([ValidateSet('ok', 'info', 'warn', 'bad')][string]$Level, [string]$Text, [string]$LogText = '') {
+function Write-Verdict ([ValidateSet('ok', 'info', 'warn', 'bad')][string]$Level, [string]$Text) {
     if ($script:PlanStep) { $script:PlanStep.Level = $Level; $script:PlanStep.Text = $Text }
-    if (-not $LogText) { $LogText = $Text }
     $v = switch ($Level) {
         'ok'   { @('ВСЁ В ПОРЯДКЕ', 'Black', 'Green') }
         'info' { @('ДЛЯ СВЕДЕНИЯ', 'Black', 'Cyan') }
@@ -227,7 +242,7 @@ function Write-Verdict ([ValidateSet('ok', 'info', 'warn', 'bad')][string]$Level
     }
     Write-Host ''
     Write-Host "  ИТОГ: $($v[0]). $Text  " -ForegroundColor $v[1] -BackgroundColor $v[2]
-    Write-Log $(switch ($Level) { 'ok' { 'OK' } 'info' { 'INFO' } 'warn' { 'WARN' } 'bad' { 'ERROR' } }) "ИТОГ: $($v[0]). $LogText"
+    Write-Log $(switch ($Level) { 'ok' { 'OK' } 'info' { 'INFO' } 'warn' { 'WARN' } 'bad' { 'ERROR' } }) "ИТОГ: $($v[0]). $Text"
 }
 function Write-Head ($m) { Write-Host ''; Write-Host "--- $m" -ForegroundColor Cyan; Write-Log 'STEP' "--- $m" }
 # То же, что Write-Info, но и в журнал: цифры, по которым потом разбираются
@@ -294,9 +309,32 @@ function Send-Notify ([string]$Title, [string]$Text) {
         $toast = [Windows.UI.Notifications.ToastNotification]::new($xml)
         $appId = '{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}\WindowsPowerShell\v1.0\powershell.exe'
         [Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier($appId).Show($toast)
-    } catch {
-        try { & msg.exe * "VPN-tools: $Title`n$Text" } catch { }
-    }
+    } catch { Write-Log 'DETAIL' "Уведомление не показано: $($_.Exception.Message)" }
+}
+
+# ---------------- свои задания Планировщика от SYSTEM ----------------
+function Get-OwnArgs ([string]$Switches) { return "-NoProfile -NonInteractive -ExecutionPolicy Bypass -WindowStyle Hidden -File `"$PSCommandPath`" $Switches" }
+# Задание запускает именно то, что нужно: программу, этот файл и с тем же пределом времени. Иначе его надо создать заново
+function Test-OwnTask ($Task, [string]$Switches, [int]$Minutes = 15) {
+    if (-not $Task) { return $false }
+    $a = @($Task.Actions)[0]
+    try { $lim = $Task.Settings.ExecutionTimeLimit; if ($lim -isnot [timespan]) { $lim = [System.Xml.XmlConvert]::ToTimeSpan("$lim") } } catch { $lim = [timespan]::Zero }
+    return ("$($a.Execute)" -eq $PsExe -and "$($a.Arguments)" -eq (Get-OwnArgs $Switches) -and $lim.TotalMinutes -eq $Minutes)
+}
+# Без окна и вопросов, работает и от батареи
+function Register-OwnTask ([string]$Name, [string]$Switches, $Trigger, [string]$About, [int]$Minutes = 15, [string]$Many = 'IgnoreNew') {
+    $x = @{ TaskPath = $TaskPath; TaskName = $Name; Description = "VPN-tools: $About"; Force = $true; ErrorAction = 'Stop' }
+    if ($Trigger) { $x.Trigger = $Trigger }
+    $x.Action = New-ScheduledTaskAction -Execute $PsExe -Argument (Get-OwnArgs $Switches)
+    $x.Principal = New-ScheduledTaskPrincipal -UserId 'S-1-5-18' -LogonType ServiceAccount -RunLevel Highest
+    $x.Settings = New-ScheduledTaskSettingsSet -StartWhenAvailable -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -DontStopOnIdleEnd -MultipleInstances $Many -ExecutionTimeLimit (New-TimeSpan -Minutes $Minutes)
+    Register-ScheduledTask @x | Out-Null
+}
+# Запуск один раз. Конец срока нужен: без него Windows не запустит задание позже, если в ту минуту ПК был выключен
+function New-OnceTrigger ([datetime]$At) {
+    $t = New-ScheduledTaskTrigger -Once -At $At
+    $t.EndBoundary = $At.AddDays(1).ToString('yyyy-MM-ddTHH:mm:ss', [cultureinfo]::InvariantCulture)
+    return $t
 }
 
 # ---------------- итог автообновления ----------------
@@ -337,10 +375,10 @@ function Set-AutoRetry ([string]$Result) {
     }
     Set-StateValue 'AutoTry' ($n + 1)
     $at = (Get-Date).AddHours(1)
-    $act = New-ScheduledTaskAction -Execute 'powershell.exe' -Argument "-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File `"$PSCommandPath`" -Auto -Retry"
+    $act = New-ScheduledTaskAction -Execute $PsExe -Argument "-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File `"$PSCommandPath`" -Auto -Retry"
     $pr = New-ScheduledTaskPrincipal -UserId (Get-Me).Name -LogonType Interactive -RunLevel Highest
     $set = New-ScheduledTaskSettingsSet -StartWhenAvailable -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -DontStopOnIdleEnd -ExecutionTimeLimit (New-TimeSpan -Minutes 30)
-    Register-ScheduledTask -TaskPath $TaskPath -TaskName $RetryTaskName -Action $act -Trigger (New-ScheduledTaskTrigger -Once -At $at) -Principal $pr -Settings $set `
+    Register-ScheduledTask -TaskPath $TaskPath -TaskName $RetryTaskName -Action $act -Trigger (New-OnceTrigger $at) -Principal $pr -Settings $set `
         -Description 'VPN-tools: повтор автообновления, которое не вышло. Удаляется само.' -Force -ErrorAction Stop | Out-Null
     Set-StateValue 'AutoRetryAt' $at.ToString('yyyy-MM-dd HH:mm')
     Write-Log 'INFO' "Автообновление повторится в $($at.ToString('HH:mm')) (попытка $($n + 1) из 3)"
@@ -422,7 +460,7 @@ function Exit-ApplyLock {
     $script:LockHandle.Dispose()
     $script:LockHandle = $null
 }
-function Get-LockWait { if ($Auto) { return 120 } else { return 5 } }
+function Get-LockWait { if ($Auto -or $VpnCommand) { return 120 } else { return 5 } }
 
 # Пока действует аварийная блокировка, все ожидания укладываются в общий предел
 $script:LockdownStart = $null
@@ -552,7 +590,9 @@ function Invoke-AfterEdit ([ValidateSet('Tun', 'Stop', 'Both')][string]$Side, [s
 function Get-State { return (Get-Snap 'состояние' { Read-State }) }
 function Read-State {
     if (Test-Path $F.State) {
-        try { return (Get-Content $F.State -Raw -Encoding UTF8 | ConvertFrom-Json) } catch { }
+        foreach ($p in $F.State, "$($F.State).bak") {                # испорчен (обрыв питания, полный диск) - прошлая копия
+            try { $j = Get-Content $p -Raw -Encoding UTF8 -ErrorAction Stop | ConvertFrom-Json; if ($j -is [System.Management.Automation.PSCustomObject]) { return $j } } catch { }
+        }
     }
     return [pscustomobject]@{}
 }
@@ -560,7 +600,13 @@ function Set-StateValue ([string]$Name, $Value) {
     if ($Value -is [array]) { $Value = $Value.PSObject.BaseObject }
     $s = Get-State
     $s | Add-Member -NotePropertyName $Name -NotePropertyValue $Value -Force
-    [System.IO.File]::WriteAllText($F.State, ($s | ConvertTo-Json -Depth 5), $Utf8NoBom)
+    # сначала новый файл целиком, потом подмена: обрыв посередине ничего не испортит
+    $new = "$($F.State).new"
+    [System.IO.File]::WriteAllText($new, ($s | ConvertTo-Json -Depth 5), $Utf8NoBom)
+    for ($i = 0; $i -lt 5; $i++) {
+        try { if (Test-Path $F.State) { [System.IO.File]::Replace($new, $F.State, "$($F.State).bak") } else { [System.IO.File]::Move($new, $F.State) }; return }
+        catch { if ($i -eq 4) { throw }; Start-Sleep -Milliseconds 100 }          # файл в эту секунду читает другая копия
+    }
 }
 
 function Get-StateList ([string]$Name) {
@@ -659,7 +705,7 @@ $PrivateV4 = @(@('0.0.0.0/8', '10.0.0.0/8', '100.64.0.0/10', '127.0.0.0/8', '169
 function Test-V4Overlap ($a, $b) { return ($a.S -le $b.E) -and ($b.S -le $a.E) }
 
 # Почему запись нельзя использовать (или $null)
-function Get-UnsafeReason ([string]$e, [string]$fam, [string[]]$Protect = @()) {
+function Get-UnsafeReason ([string]$e, [string]$fam) {
     if ($fam -eq 'v4') {
         $bd = Get-V4Bounds $e
         if (-not $bd) { return 'не разобрать адрес' }
@@ -667,10 +713,6 @@ function Get-UnsafeReason ([string]$e, [string]$fam, [string[]]$Protect = @()) {
         if (($bd.E - $bd.S) -ge 67108864) { return 'слишком широкий диапазон (шире /6)' }
         if (($bd.E - $bd.S) -ge 16777216) { return 'wide' }        # /7, /6 - только с подтверждением (Approve-WideRange)
         foreach ($p in $PrivateV4) { if ($bd.S -le $p.E -and $p.S -le $bd.E) { return 'частная или служебная сеть' } }
-        foreach ($s in $Protect) {
-            $sb = Get-V4Bounds $s
-            if ($sb -and (Test-V4Overlap $bd $sb)) { return "содержит IP VPN-сервера $s" }
-        }
         return $null
     }
     $l = $e.ToLower()
@@ -850,9 +892,11 @@ function Get-RouterQuestion {
     if ($srv.Count -and -not $local.Count) { return [pscustomobject]@{ Need = $false; Why = "ПК спрашивает не роутер, а $(($srv | Select-Object -Unique) -join ', '), и без шифрования. Зашифровать - 4-2-3." } }
     return [pscustomobject]@{ Need = $true; Why = '' }
 }
+# В другой сети роутер шифровал DNS, а про эту ещё не сказано: сеть новая или подключилась вторая (Wi-Fi)
+function Test-RouterAsk { return ((Get-RouterDns) -eq 'unknown' -and @((Get-Settings).RouterNets | Where-Object { $_.Answer -eq 'yes' }).Count -and (Get-RouterQuestion).Need) }
 function Get-RouterDnsText {
     if ((Get-DnsEncryption) -in 'policy', 'adapter') { return 'не нужно: DNS шифрует Windows' }
-    switch (Get-RouterDns) { 'yes' { 'да' } 'no' { 'нет' } 'dontknow' { 'не знаю' } default { 'не указано для этой сети' } }
+    switch (Get-RouterDns) { 'yes' { 'да' } 'no' { 'нет' } 'dontknow' { 'не знаю' } default { "не указано для этой сети$(if (Test-RouterAsk) { '. В другой ты отвечал «да» - ответь и для этой' })" } }
 }
 
 # 4-7-1: роутер отдаёт этому ПК шифрованный DNS (DoH/DoT/DNSCrypt настроены на роутере)
@@ -934,7 +978,7 @@ function Get-RepeatReason ([ValidateSet('Tun', 'Stop')][string]$Side) {
         if ($st.TunNoVpn) { return [pscustomobject]@{ Short = 'пора: применён без VPN (повтори 2-9-y)'; Text = 'Туннель-лист применён при выключенном VPN: свои домены узнаны только системным DNS или взяты с прошлого раза' } }
     } elseif ($changed -and @(Get-GroupRules $StopGroup).Count) {
         return [pscustomobject]@{ Short = 'пора: списки изменились (повтори 2-9-y)'; Text = 'Списки стоп-листа изменились после применения' }
-    } elseif ("$($st.NamesReal)" -in '', 'later' -and -not (Test-StopOnly) -and @(Get-GroupRules $StopGroup).Count -and (Test-NamesPossible)) {
+    } elseif (-not (Test-StopOnly) -and ("$($st.NamesReal)" -in '', 'later', 'dead', 'error' -or ("$($st.NamesReal)" -eq 'ok' -and -not @(Get-NameRules).Count)) -and @(Get-GroupRules $StopGroup).Count -and (Test-NamesPossible)) {
         return [pscustomobject]@{ Short = 'пора: закрыть и имена сайтов (повтори 2-9-y)'; Text = 'Имена сайтов стоп-листа ещё находятся без VPN: закрыты только адреса' }
     }
 }
@@ -995,7 +1039,6 @@ function Get-UsableAdapters ([switch]$All) {
 # Адаптеры, на которые ставятся правила: авто (все подходящие физические) или выбранные вручную
 function Get-PhysicalAdapters { return (Get-Snap 'адаптеры' { Find-PhysicalAdapters }) }
 function Find-PhysicalAdapters {
-    if ($Adapters.Count -gt 0) { return $Adapters }
     $cfg = Get-Settings
     if ($cfg.AdapterMode -eq 'manual' -and @($cfg.Adapters).Count) {
         $chosen = @($cfg.Adapters)
@@ -1013,11 +1056,12 @@ function Get-SocketCode ($Ex) {
     }
     return 'error'
 }
-function Test-Tcp ([string]$ip, [int]$port, [int]$ms) {
+# $From - с какого адреса ПК: с адреса туннеля соединение уйдёт только через VPN
+function Test-Tcp ([string]$ip, [int]$port, [int]$ms, [string]$From = '') {
     $script:TcpError = ''
     try {
         $af = ([System.Net.IPAddress]::Parse($ip)).AddressFamily
-        $c = New-Object System.Net.Sockets.TcpClient($af)
+        $c = if ($From) { New-Object System.Net.Sockets.TcpClient((New-Object System.Net.IPEndPoint([System.Net.IPAddress]::Parse($From), 0))) } else { New-Object System.Net.Sockets.TcpClient($af) }
         try {
             $ar = $c.BeginConnect($ip, $port, $null, $null)
             if (-not $ar.AsyncWaitHandle.WaitOne($ms)) { $script:TcpError = 'timeout'; return $false }
@@ -1078,13 +1122,19 @@ function Test-FirewallReal {
     finally { Remove-ProbeRule; Exit-ApplyLock }
 }
 
+# Что фильтрует сеть: сторонние файрволы и профили, где брандмауэр Windows выключен. Изменилось - проверить делом заново
+function Get-FirewallSig ($Third) {
+    $k = 'HKLM:\SYSTEM\CurrentControlSet\Services\SharedAccess\Parameters\FirewallPolicy'
+    $off = @('StandardProfile', 'PublicProfile', 'DomainProfile' | Where-Object { (Get-RegValue "$k\$_" 'EnableFirewall') -eq 0 })
+    return ((@($Third | ForEach-Object { "$($_.displayName):$($_.productState)" }) | Sort-Object) + $off) -join ';'
+}
 # Проверить и запомнить. Возвращает ok, bad, unknown
 function Update-FirewallReal {
     $r = Test-FirewallReal
     $third = @(Get-ThirdFirewalls)
     Set-StateValue 'FwReal' $r
     Set-StateValue 'FwThird' ((@($third | ForEach-Object { $_.displayName }) | Select-Object -Unique) -join ', ')
-    Set-StateValue 'FwSig' ((@($third | ForEach-Object { "$($_.displayName):$($_.productState)" }) | Sort-Object) -join ';')
+    Set-StateValue 'FwSig' (Get-FirewallSig $third)
     return $r
 }
 function Test-FirewallBad { return ("$((Get-State).FwReal)" -eq 'bad') }
@@ -1095,7 +1145,7 @@ function Get-FirewallBadText {
 # Без лишних проверок: только если есть сторонний файрвол и он изменился, или в прошлый раз было плохо
 function Confirm-FirewallReal {
     $st = Get-State
-    $sig = (@(Get-ThirdFirewalls | ForEach-Object { "$($_.displayName):$($_.productState)" }) | Sort-Object) -join ';'
+    $sig = Get-FirewallSig @(Get-ThirdFirewalls)
     if ("$($st.FwReal)" -ne 'bad' -and $sig -eq "$($st.FwSig)") { return }
     if (-not (@(Get-GroupRules $StopGroup).Count -or @(Get-Dns53Rules).Count)) { return }      # правил нет - проверять нечего
     if ((Update-FirewallReal) -eq 'bad') {
@@ -1265,14 +1315,14 @@ function Approve-WideRange ([string]$Entry, [string]$Where) {
     return $yes
 }
 
-function Get-CleanAddresses ($set, [switch]$Quiet, [switch]$V4Only, [switch]$AskWide, [string[]]$Protect = @()) {
+function Get-CleanAddresses ($set, [switch]$Quiet, [switch]$V4Only, [switch]$AskWide) {
     $clean = New-Object System.Collections.Generic.List[string]
     $domains = 0
     foreach ($e in ($set.Raw | ForEach-Object { "$_".Trim() } | Where-Object { $_ } | Select-Object -Unique)) {
         $fam = Get-EntryFamily $e
         if (-not $fam) { $domains++; continue }
         if ($V4Only -and $fam -ne 'v4') { continue }
-        $why = Get-UnsafeReason $e $fam $Protect
+        $why = Get-UnsafeReason $e $fam
         if ($why -eq 'wide') {
             if ($AskWide -and (Approve-WideRange $e "$($set.Group) / $($set.Name)")) { foreach ($x in (Remove-ExcludedV4 @($e) $PrivateV4)) { $clean.Add($x) } }     # без локальной сети и самого ПК
             continue
@@ -1290,6 +1340,12 @@ function Get-SetsInfo ($Sets) {
     $all = New-Object System.Collections.Generic.List[string]
     foreach ($s in $Sets) { foreach ($a in (Get-CleanAddresses $s -Quiet)) { $all.Add($a) } }
     return [pscustomobject]@{ Count = $all.Count; Key = (($all.ToArray() | Sort-Object -Unique) -join ' ') }
+}
+# Сколько всего адресов накрывает список
+function Get-SetsSize ($Sets) {
+    $sum = [uint64]0
+    foreach ($r in (Merge-Ranges @(foreach ($s in @($Sets | Where-Object { $_ })) { foreach ($a in (Get-CleanAddresses $s -Quiet -V4Only)) { Get-V4Bounds $a } }))) { $sum += $r.E - $r.S + 1 }
+    return $sum
 }
 # То же для сохранённого файла. Нет файла или не читается - 0
 function Get-ListFileInfo ([string]$Path) {
@@ -1328,6 +1384,13 @@ function Save-ListFromUrl ([string]$url, [string]$ListPath) {
             $script:ListKept = $true
             return $false
         }
+    }
+    $huge = [uint64]268435456                                  # 268 млн адресов - 1/16 всего интернета
+    $size = Get-SetsSize $sets
+    if ($size -gt $huge -and $size -gt 4 * (Get-SetsSize @(if (Test-Path $ListPath) { try { ConvertTo-Sets (Get-Content $ListPath -Raw -Encoding UTF8 | ConvertFrom-Json) 'list' } catch { } }))) {
+        $leaf = Split-Path $ListPath -Leaf
+        Write-Warn "Список $leaf вырос до $([int]($size / 42949673)) % всех адресов интернета. Похоже на ошибку в списке."
+        if ($Auto -or -not (Confirm-Action 'Всё равно взять его?')) { Write-Info 'Оставляю прежний список.'; Add-AutoProblem 'warn' "список $leaf слишком вырос, оставлен прежний"; $script:ListKept = $true; return $false }
     }
     # копия для 7-8 обновляется, только когда адреса изменились: повторное скачивание её не затирает
     if ((Test-Path $ListPath) -and (Get-SetsInfo $sets).Key -ne $old.Key) { Copy-Item $ListPath "$ListPath.bak" -Force }
@@ -1614,6 +1677,8 @@ function Remove-AllStopRules ([switch]$NoPrompt) {
     Remove-NetFirewallRule -Group $StopGroup
     if (@(Get-NameRules).Count) { Remove-StopNames 'off' }
     [void](Remove-WslRules)
+    $left = @(Get-GroupRules $StopGroup).Count
+    if ($left) { Write-Err "Удалились не все правила: осталось $left из $($r.Count). Повтори."; return $false }
     Write-Ok "Удалено правил: $($r.Count)"
     return $true
 }
@@ -1640,12 +1705,12 @@ function Switch-StopRules {
         $m = Read-Minutes '  На сколько минут? (Enter - 30, 0 - пока не включишь сам, n - не менять)' $min -Zero
         if ($m -lt 0) { return }
     }
+    if ($m) { Set-Pause 'StopPause' $m } else { Clear-Pause 'StopPause' 'off' }       # сначала срок: прервут - защита всё равно вернётся
     if ($on) { $r | Disable-NetFirewallRule }
     $left = @(Get-GroupRules $StopGroup | Where-Object { "$($_.Enabled)" -eq 'True' }).Count
     if ($left) { Write-Err "Выключились не все правила: ещё действует $left из $($r.Count). Повтори 2-7."; return }
-    if (@(Get-NameRules).Count) { Remove-StopNames 'off' }
+    if (@(Get-NameRules).Count) { Remove-StopNames 'paused' }
     Set-WslRules $false
-    if ($m) { Set-Pause 'StopPause' $m } else { Clear-Pause 'StopPause' 'off' }
     Write-Warn "Защита ВЫКЛЮЧЕНА$(Get-PauseText 'StopPause') - сайты «только через VPN» открываются и без VPN. Включить: 2-7-y"
 }
 # Сколько минут. $Given - набрано прямо в меню (2-7-45). Enter - 30, -1 - отмена; -Zero: 0 тоже годится
@@ -1672,7 +1737,7 @@ function Enable-StopRules {
     return $true
 }
 # ---------------- на время: защита возвращается сама ----------------
-# Когда вернуть, записано в state.json: StopPause (2-7), DnsPause (7-2). Возвращает задание «Конец паузы» в ту же минуту;
+# Когда вернуть, записано в state.json: StopPause (2-7), DnsPause (7-2), VpnPause (vpn off 10). Возвращает задание «Конец паузы» в ту же минуту;
 # запасные варианты - «Присмотр за VPN» (раз в 10 минут) и само окно
 $PauseMinutes = 30
 function Get-PauseEnd ([string]$Name) {
@@ -1688,7 +1753,8 @@ function Get-PauseText ([string]$Name, [string]$Word = 'до') {
 function Set-Pause ([string]$Name, [int]$Minutes) {
     $end = (Get-Date).AddMinutes($Minutes)
     if ($end.Second) { $end = $end.AddSeconds(60 - $end.Second) }              # в state.json - с точностью до минуты
-    Set-StateValue $Name $end.ToString('yyyy-MM-dd HH:mm')
+    Set-StateValue $Name $end.ToString('yyyy-MM-dd HH:mm', [cultureinfo]::InvariantCulture)
+    if ($WatchTunnel) { return }                                                # фоновое задание переставит себя последним
     Update-PauseTask
     Confirm-WatchTask
     if (-not @($PauseTaskName, $WatchTaskName | Where-Object { Get-ScheduledTask -TaskPath $TaskPath -TaskName $_ -ErrorAction SilentlyContinue }).Count) { Write-Warn 'Задание Планировщика не создалось, поэтому само вернётся, только если VPN-tools будет открыт.' }
@@ -1696,7 +1762,7 @@ function Set-Pause ([string]$Name, [int]$Minutes) {
 function Clear-Pause ([string]$Name, [string]$Value = '') { Set-StateValue $Name $Value; if (-not $WatchTunnel) { Update-PauseTask } }      # фоновое задание убирает себя последним
 # Задание на ближайший конец паузы. Пауз нет - задания тоже
 function Update-PauseTask {
-    $next = @(@((Get-PauseEnd 'StopPause'), (Get-PauseEnd 'DnsPause')) | Where-Object { $_ } | Sort-Object)[0]
+    $next = @(@('StopPause', 'DnsPause', 'VpnPause' | ForEach-Object { Get-PauseEnd $_ }) | Where-Object { $_ } | Sort-Object)[0]
     try {
         if (-not $next) {
             if (Get-ScheduledTask -TaskPath $TaskPath -TaskName $PauseTaskName -ErrorAction SilentlyContinue) { Unregister-ScheduledTask -TaskPath $TaskPath -TaskName $PauseTaskName -Confirm:$false -ErrorAction SilentlyContinue }
@@ -1705,21 +1771,23 @@ function Update-PauseTask {
         if (@(Test-FolderSafe).Count) { return }
         $soon = (Get-Date).AddSeconds(5)
         $at = $next.AddSeconds(1); if ($at -lt $soon) { $at = $soon }
-        $act = New-ScheduledTaskAction -Execute (Join-Path $env:WINDIR 'System32\WindowsPowerShell\v1.0\powershell.exe') -Argument "-NoProfile -NonInteractive -ExecutionPolicy Bypass -WindowStyle Hidden -File `"$PSCommandPath`" -WatchTunnel"
-        $pr = New-ScheduledTaskPrincipal -UserId 'S-1-5-18' -LogonType ServiceAccount -RunLevel Highest
-        $set = New-ScheduledTaskSettingsSet -StartWhenAvailable -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -DontStopOnIdleEnd -ExecutionTimeLimit (New-TimeSpan -Minutes 5)
-        Register-ScheduledTask -TaskPath $TaskPath -TaskName $PauseTaskName -Action $act -Trigger (New-ScheduledTaskTrigger -Once -At $at) -Principal $pr -Settings $set `
-            -Description 'VPN-tools: возвращает защиту, выключенную на время. Удаляется само.' -Force -ErrorAction Stop | Out-Null
+        Register-OwnTask $PauseTaskName '-WatchTunnel' (New-OnceTrigger $at) 'возвращает то, что выключено на время: защиту, шифрованный DNS, VPN. Удаляется само.'
     } catch { Write-ErrDetail "Задание «$PauseTaskName»" $_ }
 }
 function Resume-Pauses {
     $now = Get-Date
-    $a = Get-PauseEnd 'StopPause'; $b = Get-PauseEnd 'DnsPause'
-    if ((-not $a -or $a -gt $now) -and (-not $b -or $b -gt $now)) { return }
+    if (-not @('StopPause', 'DnsPause', 'VpnPause' | ForEach-Object { Get-PauseEnd $_ } | Where-Object { $_ -and $_ -le $now }).Count) { return }
     if (-not (Enter-ApplyLock 5)) { return }
     try {
-        $a = Get-PauseEnd 'StopPause'; $b = Get-PauseEnd 'DnsPause'          # пока ждали, могла вернуть другая копия
+        $a = Get-PauseEnd 'StopPause'; $b = Get-PauseEnd 'DnsPause'; $c = Get-PauseEnd 'VpnPause'          # пока ждали, могла вернуть другая копия
         if ($a -and $a -le $now) { Write-Head 'Время вышло: включаю стоп-лист'; if (@(Get-GroupRules $StopGroup).Count) { [void](Enable-StopRules) } else { Clear-Pause 'StopPause' } }
+        if ($c -and $c -le $now) {                                           # раньше DNS: в варианте 3 он идёт через VPN
+            if ((Test-StopOnly) -or (Test-TunnelRunning)) { Clear-Pause 'VpnPause' }
+            else {
+                Write-Head 'Время вышло: включаю VPN'
+                if ((Connect-Tunnel $false) -eq 1) { Set-Pause 'VpnPause' $WatchMinutes; Write-Warn "VPN не включился. Попробую ещё раз$(Get-PauseText 'VpnPause' 'в')." }
+            }
+        }
         if ($b -and $b -le $now) { Write-Head 'Время вышло: возвращаю шифрованный DNS'; Resume-Dns }
     } finally { Exit-ApplyLock }
 }
@@ -1833,9 +1901,7 @@ function Add-DohTemplates ($List) {
                 # как было до скрипта: вернут 4-2-1 и полный сброс
                 $saved = @(Get-StateList 'DohWas' | Where-Object { $_.Ip })
                 if (@($saved | ForEach-Object { $_.Ip }) -notcontains $d.Ip -and @(Get-StateList 'DohAdded') -notcontains $d.Ip) {
-                    # прошлая версия уже поменяла настройки, а прежних не записала: у Windows обе по умолчанию выключены
-                    $mine = [bool](Get-State).DnsApplied
-                    Set-StateValue 'DohWas' @($saved + [pscustomobject]@{ Ip = $d.Ip; Tpl = $(if ($was.DohTemplate) { "$($was.DohTemplate)" } else { $d.Tpl }); Fallback = (-not $mine -and [bool]$was.AllowFallbackToUdp); Auto = (-not $mine -and [bool]$was.AutoUpgrade) })
+                    Set-StateValue 'DohWas' @($saved + [pscustomobject]@{ Ip = $d.Ip; Tpl = $(if ($was.DohTemplate) { "$($was.DohTemplate)" } else { $d.Tpl }); Fallback = [bool]$was.AllowFallbackToUdp; Auto = [bool]$was.AutoUpgrade })
                 }
                 Set-DnsClientDohServerAddress -ServerAddress $d.Ip -DohTemplate $d.Tpl -AllowFallbackToUdp $false -AutoUpgrade $true -ErrorAction Stop | Out-Null
             } else {
@@ -1898,7 +1964,7 @@ function Update-StopNames ([string[]]$Sites) {
     if (-not $n.Names.Count) { Remove-StopNames 'none'; Write-Info 'Имён для стоп-листа нет - сайты закрыты по адресам'; return }
     if ($n.Names.Count -gt $NamesMax) { Remove-StopNames 'none'; Write-Warn "Имён в стоп-листе слишком много ($($n.Names.Count)) - сайты закрыты только по адресам"; return }
     $st = Get-State
-    if (-not (Test-TunnelAlive) -and "$($st.NamesReal)" -ne 'ok') {
+    if (-not (Test-TunnelAlive) -and "$($st.NamesReal)" -notin 'ok', 'paused') {        # paused - до паузы уже проверено
         Set-StateValue 'NamesReal' 'later'
         Write-Warn 'VPN выключен: имена сайтов стоп-листа закрою, когда применишь при включённом VPN (2-9-y). Пока сайты закрыты по адресам.'
         return
@@ -2176,11 +2242,11 @@ function Set-TunnelAuto ([bool]$On) {
 # VPN оставили включённым: служба есть и запускается вместе с Windows
 function Test-TunnelWanted { $s = Get-TunnelService; return ($s -and "$($s.StartType)" -ne 'Manual') }
 
-# Выключить VPN. Служба остаётся, но сама не запустится
-function Stop-Tunnel {
+# Выключить VPN. Служба остаётся, но сама не запустится. -Keep - выключить на время: после перезагрузки ПК VPN включится, как обычно
+function Stop-Tunnel ([switch]$Keep) {
     if (-not (Get-TunnelService)) { return $true }
     if (-not (Stop-TunnelSvc)) { Write-Warn 'VPN не выключился: служба туннеля не останавливается. Повтори vpn; не помогло - перезагрузи ПК.'; return $false }
-    if (-not (Test-TunnelDeletePending)) { Set-TunnelAuto $false }
+    if (-not $Keep -and -not (Test-TunnelDeletePending)) { Set-TunnelAuto $false }
     Write-Log 'INFO' 'Служба туннеля остановлена'
     return $true
 }
@@ -2411,20 +2477,6 @@ function Get-TunnelResolvers {
     if (-not (Test-TunnelAlive)) { return @() }
     $all = @(Get-NetRoute -AddressFamily IPv4 -ErrorAction SilentlyContinue)      # маршрутов тысячи: читаются один раз на все DNS
     return @($Resolvers | Where-Object { (Get-RouteAlias $_.Ip $all) -eq $TunnelName })
-}
-
-# IP домена: DNS через туннель (+ системный, если -UseSystem); ответы объединяются, повторы убираются.
-# Достаточно, чтобы ответил хотя бы один. Нули и частные адреса отбрасываются (кроме -KeepPrivate).
-function Resolve-Multi ([string]$Name, $TunnelResolvers, [switch]$UseSystem, [switch]$KeepPrivate) {
-    $set = New-Object 'System.Collections.Generic.HashSet[string]'
-    if ($UseSystem) { foreach ($ip in @(Resolve-A $Name)) { [void]$set.Add($ip) } }
-    $from = if (@($TunnelResolvers).Count) { Get-TunnelAddress } else { '' }
-    foreach ($r in $TunnelResolvers) {
-        if (-not $from -and (Get-RouteAlias $r.Ip) -ne $TunnelName) { continue }        # VPN выключили, пока шёл опрос
-        foreach ($ip in @(Invoke-RawDnsA $Name $r.Ip $from)) { [void]$set.Add($ip) }
-    }
-    if ($KeepPrivate) { return @($set | Where-Object { $_ -ne '0.0.0.0' }) }
-    return @($set | Where-Object { -not (Get-UnsafeReason $_ 'v4') })
 }
 
 # IP своих доменов. $Names - из файла (о них можно писать), $Silent - из зашифрованного списка и служебные
@@ -3251,36 +3303,130 @@ function Switch-Tunnel {
     if (-not (Enter-ApplyLock 3)) { Write-Err $LockBusyText; return }
     try { Switch-TunnelLocked } finally { Exit-ApplyLock }
 }
+# Пункт 1. 1-y - подключить заново, 1-n - выключить: что бы ни было сейчас. vpn on, vpn off, vpn off 10, vpn restart - то же, что снаружи (4-11)
 function Switch-TunnelLocked {
     $on = Test-TunnelRunning
-    $ans = Pop-Line Answer                                   # 1-y - подключить заново, 1-n - выключить: что бы ни было сейчас
-    if ($ans -eq 'n' -and -not $on) { Write-Ok 'VPN и так выключен'; return }
+    $ans = Pop-Line Answer; $c = Pop-Line Choice; $x = Pop-Line Extra
+    if ($c) {
+        $w = Get-VpnWord "$c $x"
+        if ($w) { [void](Set-VpnState $w.Word $w.Min) } else { Write-Err 'Минут может быть от 1 до 1440 (сутки)' }
+        return
+    }
     if (-not $ans -and $null -ne $script:ShownVpn -and $script:ShownVpn -ne $on) {
-        # в меню было другое: VPN включили или выключили в окне AmneziaWG. Сделать наоборот было бы неожиданно
-        Write-Info "VPN уже $(if ($on) { 'включён' } else { 'выключен' }): это сделали не из VPN-tools, пока меню было на экране."
+        # в меню было другое: VPN включили или выключили в окне AmneziaWG или командой vpn. Сделать наоборот было бы неожиданно
+        Write-Info "VPN уже $(if ($on) { 'включён' } else { 'выключен' }): это сделали не в этом окне, пока меню было на экране."
         $script:ShownVpn = $on
         if (-not (Confirm-Action $(if ($on) { 'Выключить его?' } else { 'Включить его?' }))) { return }
     }
-    if ($on -and $ans -ne 'y') {
-        if (Stop-Tunnel) { Write-Ok 'VPN отключён'; Clear-DnsClientCache }    # без старых ответов DNS, полученных через VPN
-        return
+    [void](Set-VpnState $(if ($ans -eq 'y') { 'restart' } elseif ($ans -eq 'n' -or $on) { 'off' } else { 'on' }))
+}
+# Что набрали после vpn: «off 10», «off-10», «щаа». Word - on, off, restart или status, Min - минуты. Пусто - не понял
+function Get-VpnWord ([string]$Text) {
+    if ("$Text".Trim() -notmatch '^(on|off|restart|status|щт|щаа|куыефке|ыефегы)(?:[\s-]+(\d{1,4}))?$') { return }
+    $w = switch ($Matches[1]) { 'щт' { 'on' } 'щаа' { 'off' } 'куыефке' { 'restart' } 'ыефегы' { 'status' } default { "$_".ToLowerInvariant() } }
+    $m = [int]"0$($Matches[2])"
+    if ($Matches[2] -and ($w -ne 'off' -or $m -gt 1440)) { return }
+    return [pscustomobject]@{ Word = $w; Min = $m }
+}
+# Одним словом: on - работает, wait - включён, но сервер молчит, off - выключен. Прав администратора не нужно
+function Get-VpnState {
+    if (-not (Test-TunnelRunning)) { return 'off' }
+    $me = Get-TunnelAddress
+    if ($me) { foreach ($ip in $DnsMain) { if (Test-Tcp $ip 443 2000 $me) { return 'on' } } }
+    return 'wait'
+}
+# $Word: on - включить, restart - подключить заново, off - выключить; $Min - на сколько минут, 0 - пока не включат.
+# Возвращает 0 - готово, 1 - не вышло, 2 - включён, но сервер молчит
+function Set-VpnState ([string]$Word, [int]$Min = 0) {
+    $run = Test-TunnelRunning
+    $was = Get-PauseEnd 'VpnPause'
+    if ($Word -eq 'off') {
+        if (-not $run -and -not ($Min -and $was)) {
+            if ($was) { Clear-Pause 'VpnPause'; Set-TunnelAuto $false }             # был выключен на время, а теперь - пока не включат
+            Write-Ok "VPN и так выключен$(if ($Min) { ', сам не включится' })"
+            return 0
+        }
+        if ($Min) { Set-Pause 'VpnPause' $Min }                                   # сначала срок: прервут - VPN всё равно вернётся
+        if ($run -and -not (Stop-Tunnel -Keep:($Min -gt 0))) { if ($Min) { Clear-Pause 'VpnPause' }; return 1 }
+        if (-not $Min -and $was) { Clear-Pause 'VpnPause' }
+        Clear-DnsClientCache                                                      # без старых ответов DNS, полученных через VPN
+        Write-Ok "VPN отключён$(if ($Min) { "$(Get-PauseText 'VpnPause'), потом включится сам" })"
+        return 0
     }
-    if (-not (Test-Path $F.Current)) { Write-Err 'Нет собранного конфига - 2-9 (применить); если нет файла подключения - 4-1'; return }
+    if ($Word -eq 'on' -and $run -and (Get-VpnState) -eq 'on') { if ($was) { Clear-Pause 'VpnPause' }; Write-Ok 'VPN и так работает'; return 0 }
+    return (Connect-Tunnel $run)
+}
+# Включить VPN или подключить заново ($Again). Возвращает то же, что Set-VpnState
+function Connect-Tunnel ([bool]$Again) {
+    if (-not (Test-Path $F.Current)) { Write-Err 'Нет собранного конфига - 2-9 (применить); если нет файла подключения - 4-1'; return 1 }
     Confirm-StopAmneziaVpn
     foreach ($c in (Get-Conflicts)) { Write-Warn $c }
     if (Test-BasePending) { Write-Info 'Импортированный конфиг ещё не применён - подключаю с прежним. Применить новый: 2-9.' }
-    Write-Info $(if ($on) { 'Подключаю заново...' } else { 'Подключаю...' })
-    if (-not (Start-Tunnel)) { return }
+    Write-Info $(if ($Again) { 'Подключаю заново...' } else { 'Подключаю...' })
+    if (-not (Start-Tunnel)) { return 1 }
+    if (Get-PauseEnd 'VpnPause') { Clear-Pause 'VpnPause' }
     $h = Test-TunnelHealthy 40
     if (-not $h.Handshake) {
         Write-Warn 'Сервер не ответил. Узнаю его адрес заново и пробую ещё раз.'
         $h = Connect-OtherIp $h 40
     }
-    if ($h.Ok) { Write-Ok "VPN подключён ($($h.Message))"; return }
-    if ($h.Handshake) { Write-Warn "VPN подключён, но не всё в порядке: $($h.Message)"; return }
+    if ($h.Ok) { Write-Ok "VPN подключён ($($h.Message))"; return 0 }
+    if ($h.Handshake) { Write-Warn "VPN подключён, но не всё в порядке: $($h.Message)"; return $(if ($h.ViaTunnel -and $h.Tcp) { 0 } else { 2 }) }
     Write-Err "Сервер VPN не отвечает ($($h.Message))"
-    if (Test-TunnelRunning) { Write-WaitText }
+    if (-not (Test-TunnelRunning)) { return 1 }
+    Write-WaitText
+    return 2
 }
+
+# ---------------- 4-11: команда vpn для других скриптов ----------------
+# VPN-tools.cmd on, off, off 10, restart, status. Возвращает код выхода: 0 - готово (status: работает), 1 - не вышло (status:
+# выключен), 2 - сервер молчит, 3 - VPN-tools занят, 4 - команда не понята, 5 - нет прав администратора
+function Invoke-VpnCommand ([string]$Text) {
+    $w = Get-VpnWord $Text
+    if (-not $w) { Write-Host 'vpn on | vpn off | vpn off 10 (минут, до 1440) | vpn restart | vpn status'; return 4 }
+    if (Test-StopOnly) { Write-Err 'VPN управляет другая программа: режим «только стоп-лист» (4-8)'; return 1 }
+    if ($w.Word -eq 'status') { $st = Get-VpnState; Write-Host $st; return @{ on = 0; off = 1; wait = 2 }[$st] }
+    if (-not $IsAdmin) { return (Invoke-VpnByTask $w) }
+    Write-Log 'MENU' ">>> vpn $($w.Word)$(if ($w.Min) { " $($w.Min)" })"
+    try { Clear-StaleLockdown } catch { Write-ErrDetail 'Аварийная блокировка' $_ }
+    if (-not (Enter-ApplyLock (Get-LockWait))) { Write-Err $LockBusyText; return 3 }
+    try { return (Set-VpnState $w.Word $w.Min) } finally { Exit-ApplyLock }
+}
+# Задание «Команда vpn». Через корень: на саму папку «VPN-tools» у обычного окна прав может не быть
+function Get-ComTask {
+    $sch = New-Object -ComObject Schedule.Service
+    $sch.Connect()
+    return $sch.GetFolder('\').GetTask("$($TaskPath.Trim('\'))\$VpnTaskName")
+}
+# Окно без прав администратора: команду выполняет задание от SYSTEM. Его нет - разрешение спросит Windows
+function Invoke-VpnByTask ($W) {
+    $arg = "$($W.Word)$(if ($W.Min) { "-$($W.Min)" })"
+    $why = ''
+    $t = try { Get-ComTask } catch { $why = $_.Exception.Message.Trim(); $null }
+    $code = 1
+    if ($t) {
+        $was = $t.LastRunTime; $at = Get-Date
+        [void]$t.Run($arg)
+        while ($true) {
+            Start-Sleep -Milliseconds 300
+            $t = Get-ComTask; $sec = ((Get-Date) - $at).TotalSeconds
+            if ($t.LastRunTime -ne $was -and $t.State -notin 2, 4) { $code = [int]$t.LastTaskResult; break }      # 2 - в очереди, 4 - идёт
+            if ($sec -gt 600 -or ($sec -gt 30 -and $t.LastRunTime -eq $was)) { Write-Err "Задание «$VpnTaskName» не запустилось или не кончилось. Включи 4-11 заново."; return 1 }
+        }
+    } else {
+        Write-Info "Задание «$VpnTaskName» недоступно ($why), поэтому разрешение спросит Windows. Чтобы не спрашивала - 4-11-y в окне VPN-tools."
+        try { $code = (Start-Process -FilePath $PsExe -Verb RunAs -WindowStyle Hidden -Wait -PassThru -ErrorAction Stop -ArgumentList (Get-OwnArgs "-VpnCommand $arg")).ExitCode }
+        catch { Write-Err 'Без разрешения VPN не переключить.'; return 5 }
+    }
+    switch ($code) {
+        0       { Write-Ok $(if ($W.Word -eq 'off') { "VPN отключён$(Get-PauseText 'VpnPause')" } else { 'VPN подключён' }) }
+        2       { Write-Warn 'VPN включён, но сервер не отвечает' }
+        3       { Write-Err $LockBusyText }
+        default { Write-Err 'Не вышло. Причина - в журнале VPN-tools (7-4)' }
+    }
+    return $code
+}
+
 # Узнать адреса сервера заново и попробовать каждый по разу. Возвращает последнюю проверку
 function Connect-OtherIp ($Health, [int]$WaitSec) {
     for ($i = 0; $i -lt 4; $i++) {
@@ -3331,8 +3477,6 @@ function Get-Conflicts {
         if ($s.Name -match 'AmneziaVPN') { $out += "Запущена служба AmneziaVPN ($($s.Name)) - её KillSwitch и маршруты могут мешать (7-6-1 - остановить)" }
     }
     foreach ($n in @(Get-OtherTunnels)) { $t = @(Get-ClashText (Get-TunnelClash $n)); if ($t.Count) { $out += "$($t[0]): $($t[1])" } }
-    $old = @(Get-NetFirewallRule -Group 'VPN-only (Amnezia)' -ErrorAction SilentlyContinue)
-    if ($old.Count) { $out += "Остались правила старого скрипта vpn-only-firewall: $($old.Count) (7-9 - полный сброс удалит)" }
     return $out
 }
 
@@ -3343,7 +3487,7 @@ function Test-AmneziaVpnRunning {
 
 # Предложить остановить AmneziaVPN перед работой с туннелем
 function Confirm-StopAmneziaVpn {
-    if ($Auto -or -not (Test-AmneziaVpnRunning)) { return }
+    if ($Auto -or $VpnCommand -or $WatchTunnel -or $SyncAdapters -or $CheckTunnel -or -not (Test-AmneziaVpnRunning)) { return }      # спросить некого
     Write-Warn 'Запущена AmneziaVPN - её KillSwitch и маршруты могут мешать'
     if (Confirm-Action 'Остановить AmneziaVPN сейчас?') { Stop-AmneziaVpn }
 }
@@ -3499,7 +3643,11 @@ function Get-DnsEncText ([switch]$Short) {
         'adapter' { if ($Short) { return 'шифрованный (на адаптере)' } else { return 'шифрованный - настроен на адаптере (Параметры Windows -> Сеть -> DNS)' } }
         'router'  { if ($Short) { return 'шифрует роутер' } else { return 'шифрует роутер (по твоему ответу, 4-7-1)' } }
         'partial' { if ($Short) { return 'шифруется НЕ ВЕЗДЕ' } else { return 'шифруется не везде (часть серверов без шифрования или с откатом на обычный)' } }
-        default   { if (Get-PauseEnd 'DnsPause') { return "обычный$(Get-PauseText 'DnsPause'), потом шифрованный" }; return 'обычный, не шифруется' }
+        default   {
+            if (Get-PauseEnd 'DnsPause') { return "обычный$(Get-PauseText 'DnsPause'), потом шифрованный" }
+            if (Test-RouterAsk) { return 'обычный; шифрует ли его роутер в этой сети, не сказано: 4-7-1' }
+            return 'обычный, не шифруется'
+        }
     }
 }
 
@@ -3565,6 +3713,8 @@ function Save-DnsBackup {
 # обычный - имена не находились бы. Ставим те же серверы; прежние запоминаем, чтобы 4-2-1 их вернул.
 # Адаптеры, которые уже есть в сохранённых настройках, не трогаются: DNS на них могли сменить вручную
 function Sync-DnsAdapters {
+    # IPv6 выключил скрипт - выключить и на новом адаптере, при любом варианте DNS
+    if (@(Get-StateList 'V6Off').Count) { foreach ($a in @(Get-PhysicalAdapters | Where-Object { (Get-NetAdapterBinding -Name $_ -ComponentID ms_tcpip6 -ErrorAction SilentlyContinue).Enabled })) { Set-IPv6Binding $a $false } }
     if (-not (Test-Path $F.DnsBackup)) { return }
     if ((Get-RegValue $DnsPolicyKey 'DoHPolicy') -ne 3) { Complete-DnsRestore; return }
     $b = $null
@@ -3650,10 +3800,11 @@ function Set-DnsVariant {
     Write-Info "Сейчас: $(Get-DnsEncText)"
     Write-Host ''
     $m = @{ 1 = '   '; 2 = '   '; 3 = '   ' }; $m[$cur] = '[*]'
-    Write-Host "  1) $($m[1]) Как в настройках Windows   скрипт DNS не меняет; шифрованный на адаптере, если был, остаётся"
+    $byRouter = (Get-RouterDns) -eq 'yes'
+    Write-Host "  1) $($m[1]) Как в настройках Windows   $(if ($byRouter) { 'рекомендуется: DNS шифрует роутер, и домашние имена знает он' } else { 'скрипт DNS не меняет; шифрованный на адаптере, если был, остаётся' })"
     Write-Host "  2) $($m[2]) Шифрованный                $(if ($so) { 'напрямую или через твой VPN' } else { 'напрямую, мимо VPN' })"
     if (-not $so) {
-        Write-Host "  3) $($m[3]) Шифрованный, через VPN     рекомендуется"
+        Write-Host "  3) $($m[3]) Шифрованный, через VPN     $(if ($byRouter) { 'мимо роутера' } elseif (Test-RouterAsk) { 'мимо роутера; сначала ответь, шифрует ли DNS он сам: 4-7-1' } else { 'рекомендуется' })"
         Write-Host '                                     VPN не отвечает - временно как в варианте 2'
     }
     $map = [ordered]@{ '^1$' = 1; '^2$' = 2 }
@@ -3669,10 +3820,13 @@ function Set-DnsVariant {
     if ($v -eq 1) { if (Get-PauseEnd 'DnsPause') { Clear-Pause 'DnsPause' }; Restore-Dns } else { Enable-EncryptedDns $v }
 }
 
+# Пропускает ли сеть шифрованный DNS напрямую
+function Test-ReserveDoh { return [bool]@($DohServers | Where-Object { $_.Reserve } | Where-Object { Test-DohServer $_.Ip ([uri]$_.Tpl).Host }).Count }
 # $V6: ask - спросить про IPv6, off - выключить, keep - не трогать (возврат после паузы)
 function Enable-EncryptedDns ([int]$Variant = 3, [ValidateSet('ask', 'off', 'keep')][string]$V6 = 'ask') {
     if ($Variant -eq 3 -and (Test-StopOnly)) { $Variant = 2 }
     Write-Head "DNS: $($DnsVariantName[$Variant])"
+    if (-not (Get-Command Get-DnsClientDohServerAddress -ErrorAction SilentlyContinue)) { Write-Err 'Эта Windows не умеет шифрованный DNS: нужна Windows 11. Ничего не изменено.'; return }
     if (-not @(Get-PhysicalAdapters).Count) { Write-Err 'Нет подходящих сетевых адаптеров, DNS поставить некуда. Ничего не изменено. Выбрать адаптеры - 4-6.'; return }
     if ((Get-DnsVariant) -eq 1 -and $V6 -eq 'ask') {
         $cs = Get-CimInstance -ClassName Win32_ComputerSystem -ErrorAction SilentlyContinue
@@ -3680,6 +3834,7 @@ function Enable-EncryptedDns ([int]$Variant = 3, [ValidateSet('ask', 'off', 'kee
             Write-Warn "ПК в домене организации ($($cs.Domain)). С шифрованным DNS он может перестать находить её серверы, диски и принтеры."
             if (-not (Confirm-Action 'Всё равно включить?')) { return }
         }
+        elseif ((Get-RouterQuestion).Need) { Write-Warn 'Сейчас имена узнаёт роутер. Дальше ПК не будет его спрашивать: домашние имена (NAS, умный дом), которые знает только он, перестанут находиться. Вернуть: 4-2-1. Нужны одно-два имени - впиши их в hosts: 8.' }
     }
     if (Test-StopOnly) { Write-Info 'Режим «только стоп-лист»: запросы идут напрямую или через твой VPN. Напрямую иностранный DNS могут замедлять.' }
     elseif ($Variant -eq 3) {
@@ -3691,7 +3846,7 @@ function Enable-EncryptedDns ([int]$Variant = 3, [ValidateSet('ask', 'off', 'kee
     }
     else {
         Write-Info "Напрямую: $($DnsReserve -join ', '). Проверяю, пропускает ли их эта сеть..."
-        if (-not @($DohServers | Where-Object { $_.Reserve } | Where-Object { Test-DohServer $_.Ip ([uri]$_.Tpl).Host }).Count) {
+        if (-not (Test-ReserveDoh)) {
             Write-Warn 'Эта сеть не пропускает шифрованный DNS напрямую: сайты по имени могут не открываться.'
             if (-not (Confirm-Action 'Всё равно включить?')) { return }
         }
@@ -3851,7 +4006,7 @@ function Switch-PlainDns {
             $min = "$(Read-Host '  Enter - вернуть шифрованный сейчас, число - продлить на столько минут, n - не менять')".Trim()
             if ($min -match '^(n|no|т|нет)$') { return }
         }
-        if (-not $min -or $min -match '^(y|yes|н|д|да)$') { Resume-Dns; return }
+        if (-not $min -or $min -match '^(y|yes|н|д|да)$') { Resume-Dns -Ask; return }
         $m = Read-Minutes '  На сколько минут? (Enter - 30, n - не менять)' $min
         if ($m -gt 0) { Set-Pause 'DnsPause' $m; Write-Ok "Обычный DNS$(Get-PauseText 'DnsPause')" }
         return
@@ -3875,9 +4030,15 @@ function Suspend-Dns ([int]$Minutes = $PauseMinutes) {
     if ((Get-DnsEncryption) -in 'adapter', 'partial') { Write-Warn 'В Параметрах Windows на адаптере настроен свой шифрованный DNS. Страница входа может не открыться: поставь там на время «Автоматически (DHCP)».' }
     Write-Warn "Обычный DNS$(Get-PauseText 'DnsPause'): провайдер видит, какие сайты ты ищешь. Вернуть раньше: 7-2-y"
 }
-function Resume-Dns {
+# $Ask - вернуть попросил человек (7-2-y): сеть не пропускает - решает он. Время вышло само - подождать ещё, а не оставить ПК без DNS
+function Resume-Dns ([switch]$Ask) {
     $st = Get-State
     $v = [int]"0$($st.DnsPauseMode)"
+    if (-not $Ask -and $v -eq 2 -and -not (Test-ReserveDoh)) {
+        Set-Pause 'DnsPause' $WatchMinutes
+        Write-Info "Эта сеть не пропускает шифрованный DNS. Обычный остаётся$(Get-PauseText 'DnsPause'), потом попробую снова."
+        return
+    }
     Clear-Pause 'DnsPause'
     if ($v -lt 2 -or (Get-DnsVariant) -ne 1) { return }
     Enable-EncryptedDns $v $(if ("$($st.DnsPauseV6)" -eq 'keep') { 'keep' } else { 'off' })
@@ -3917,19 +4078,21 @@ function Restore-Dns ([switch]$NoPrompt) {
     Remove-DnsPolicy $b
     Restore-DohTemplates
     Save-DnsLeft $b $left
-    if ($left.Count) { Write-Warn "DNS не возвращён: $(($left | ForEach-Object { $_.Alias }) -join ', '). Настройки сохранены: появится адаптер - DNS вернётся на него сам." }
+    if ($left.Count) { Write-Warn "DNS не возвращён: $(($left | ForEach-Object { $_.Alias }) -join ', ') (сейчас выключено). Настройки сохранены: включишь - DNS вернётся сам." }
     Write-Ok "Готово. Сейчас DNS: $(Get-DnsEncText)"
 }
 # Вернуть одному адаптеру его DNS и IPv6. $false - адаптера сейчас нет или не вышло: запись надо сохранить
 function Restore-AdapterDns ($Item, [switch]$Quiet) {
     $na = Get-NetAdapter -Name $Item.Alias -ErrorAction SilentlyContinue | Select-Object -First 1
     if (-not $na -and $Item.Guid) { $na = Get-NetAdapter -ErrorAction SilentlyContinue | Where-Object { "$($_.InterfaceGuid)" -eq "$($Item.Guid)" } | Select-Object -First 1 }     # переименовали
-    if (-not $na) { if (-not $Quiet) { Write-Info "$($Item.Alias): такого адаптера сейчас нет" }; return $false }
+    if (-not $na) { return $false }
     $al = $na.Name
+    $dns = @(Get-DnsClientServerAddress -InterfaceAlias $al -AddressFamily IPv4 -ErrorAction SilentlyContinue)
+    if (-not $dns.Count) { return $false }                       # выключен: Windows не даст поставить на него DNS
     # списки, которые мог поставить скрипт. На адаптере другой - значит, DNS сменили вручную, его не трогаем
     $ours = @("$((Get-State).DnsApplied)", (@($DohServers | ForEach-Object { $_.Ip }) -join ' '), (@($DohStandard | ForEach-Object { $_.Ip }) -join ' '), ($DnsReserve -join ' '))
     try {
-        $cur = "$(@((Get-DnsClientServerAddress -InterfaceAlias $al -AddressFamily IPv4 -ErrorAction SilentlyContinue).ServerAddresses) -join ' ')"
+        $cur = "$(@($dns.ServerAddresses) -join ' ')"
         if ($cur -and $ours -notcontains $cur) { Write-Info "${al}: DNS сменили вручную ($($cur -replace ' ', ', ')) - оставляю" }
         else {
             $was = @("$($Item.Static)" -split '[ ,;]+' | Where-Object { $_ })
@@ -3937,7 +4100,9 @@ function Restore-AdapterDns ($Item, [switch]$Quiet) {
             else { Set-DnsClientServerAddress -InterfaceAlias $al -ResetServerAddresses -ErrorAction Stop }
             Write-Ok "${al}: вернул DNS $(if ($was.Count) { $was -join ', ' } else { '«автоматически» (от роутера)' })"
         }
-        if ($Item.IPv6) { Enable-NetAdapterBinding -Name $al -ComponentID ms_tcpip6 -ErrorAction SilentlyContinue; Set-V6Mark $al $false; Write-Info "${al}: IPv6 снова включён, как было" }
+        # Пока стоит стоп-лист, IPv6 не включать: сайты «только через VPN» пошли бы через него мимо VPN. Полный сброс вернёт его по списку V6Off
+        if ($Item.IPv6 -and -not @(Get-GroupRules $StopGroup).Count) { Enable-NetAdapterBinding -Name $al -ComponentID ms_tcpip6 -ErrorAction SilentlyContinue; Set-V6Mark $al $false; Write-Info "${al}: IPv6 снова включён, как было" }
+        elseif ($Item.IPv6 -and -not $Quiet) { Write-Info "${al}: IPv6 оставляю выключенным, иначе сайты «только через VPN» пойдут мимо VPN. Включить: 4-5-y" }
         return $true
     } catch { Write-ErrDetail $al $_; return $false }
 }
@@ -3947,7 +4112,10 @@ function Save-DnsLeft ($Backup, $Left) {
         $Backup | Add-Member -NotePropertyName 'Partial' -NotePropertyValue $true -Force
         $Backup.Adapters = @($Left)
         [System.IO.File]::WriteAllText($F.DnsBackup, ($Backup | ConvertTo-Json -Depth 5), $Utf8NoBom)
-    } else { Move-Item $F.DnsBackup "$($F.DnsBackup).restored-$(Get-Date -Format 'yyyyMMdd-HHmm')" -Force }
+    } else {
+        Get-ChildItem -Path $DataDir -Filter 'dns-backup.json.restored*' -File -ErrorAction SilentlyContinue | Remove-Item -Force -ErrorAction SilentlyContinue
+        Move-Item $F.DnsBackup "$($F.DnsBackup).restored" -Force                    # хранится одна прошлая копия
+    }
 }
 # Адаптера не было, когда возвращали DNS (4-2-1), а теперь он появился
 function Complete-DnsRestore {
@@ -3959,11 +4127,9 @@ function Complete-DnsRestore {
 }
 # Вернуть настройки известных Windows DoH-серверов, какие были до скрипта. DNS для имён стоп-листа не трогается, пока он нужен
 function Restore-DohTemplates ([switch]$All) {
-    $st = Get-State
     $keep = if (-not $All -and @(Get-NameRules).Count) { @($NameDns | ForEach-Object { $_.Ip }) } else { @() }
     $was = @(Get-StateList 'DohWas' | Where-Object { $_.Ip })
     $add = @(Get-StateList 'DohAdded')
-    if (-not $was.Count -and $st.DnsApplied) { $was = @($DohStandard | Where-Object { $add -notcontains $_.Ip } | ForEach-Object { [pscustomobject]@{ Ip = $_.Ip; Tpl = $_.Tpl; Fallback = $false; Auto = $false } }) }
     foreach ($x in @($was | Where-Object { $keep -notcontains $_.Ip })) {
         try { Set-DnsClientDohServerAddress -ServerAddress $x.Ip -DohTemplate $x.Tpl -AllowFallbackToUdp ([bool]$x.Fallback) -AutoUpgrade ([bool]$x.Auto) -ErrorAction Stop | Out-Null }
         catch { Write-Log 'DETAIL' "DoH $($x.Ip): $($_.Exception.Message)" }
@@ -4109,21 +4275,15 @@ function Confirm-AdapterTask {
         Write-Info 'Новый адаптер получит защиту только при следующем запуске VPN-tools. Как исправить - README, «Установка».'
         return
     }
-    $exe = Join-Path $env:WINDIR 'System32\WindowsPowerShell\v1.0\powershell.exe'
-    $arg = "-NoProfile -NonInteractive -ExecutionPolicy Bypass -WindowStyle Hidden -File `"$PSCommandPath`" -SyncAdapters"
-    if ($t -and "$(@($t.Actions)[0].Arguments)" -eq $arg) { return }
+    if (Test-OwnTask $t '-SyncAdapters') { return }
     try {
-        $act = New-ScheduledTaskAction -Execute $exe -Argument $arg
         $cls = Get-CimClass -Namespace 'Root/Microsoft/Windows/TaskScheduler' -ClassName 'MSFT_TaskEventTrigger' -ErrorAction Stop
         $net = New-CimInstance -CimClass $cls -ClientOnly
         $net.Enabled = $true
         $net.Subscription = '<QueryList><Query Id="0" Path="Microsoft-Windows-NetworkProfile/Operational"><Select Path="Microsoft-Windows-NetworkProfile/Operational">*[System[(EventID=10000)]]</Select></Query></QueryList>'
         $boot = New-ScheduledTaskTrigger -AtStartup
         $boot.Delay = 'PT30S'
-        $pr = New-ScheduledTaskPrincipal -UserId 'S-1-5-18' -LogonType ServiceAccount -RunLevel Highest
-        $set = New-ScheduledTaskSettingsSet -StartWhenAvailable -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -DontStopOnIdleEnd -MultipleInstances Queue -ExecutionTimeLimit (New-TimeSpan -Minutes 15)
-        Register-ScheduledTask -TaskPath $TaskPath -TaskName $AdapterTaskName -Action $act -Trigger @($net, $boot) -Principal $pr -Settings $set `
-            -Description 'VPN-tools: ставит стоп-лист и запрет порта 53 на новые сетевые адаптеры при подключении к сети.' -Force -ErrorAction Stop | Out-Null
+        Register-OwnTask $AdapterTaskName '-SyncAdapters' @($net, $boot) 'ставит стоп-лист и запрет порта 53 на новые сетевые адаптеры при подключении к сети.' 15 Queue
         Write-Ok "Создано задание «$AdapterTaskName»: новый сетевой адаптер получит защиту сам, без запуска VPN-tools"
     } catch { Write-ErrDetail "Задание «$AdapterTaskName» не создалось" $_ }
 }
@@ -4262,17 +4422,11 @@ function Confirm-TunnelTask {
         if ($bad.Count) { Write-Warn "Задание «$TunnelTaskName» не создано: скрипт могут изменить не только администраторы - README, «Установка»" }
         return
     }
-    $exe = Join-Path $env:WINDIR 'System32\WindowsPowerShell\v1.0\powershell.exe'
-    $arg = "-NoProfile -NonInteractive -ExecutionPolicy Bypass -WindowStyle Hidden -File `"$PSCommandPath`" -CheckTunnel"
-    if ($t -and "$(@($t.Actions)[0].Arguments)" -eq $arg) { return }
+    if (Test-OwnTask $t '-CheckTunnel') { return }
     try {
-        $act = New-ScheduledTaskAction -Execute $exe -Argument $arg
         $logon = New-ScheduledTaskTrigger -AtLogOn
         $logon.Delay = 'PT1M'                                # сеть и служба туннеля должны успеть подняться
-        $pr = New-ScheduledTaskPrincipal -UserId 'S-1-5-18' -LogonType ServiceAccount -RunLevel Highest
-        $set = New-ScheduledTaskSettingsSet -StartWhenAvailable -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -DontStopOnIdleEnd -ExecutionTimeLimit (New-TimeSpan -Minutes 15)
-        Register-ScheduledTask -TaskPath $TaskPath -TaskName $TunnelTaskName -Action $act -Trigger $logon -Principal $pr -Settings $set `
-            -Description 'VPN-tools: после входа в Windows проверяет VPN и при смене IP сервера переподключает.' -Force -ErrorAction Stop | Out-Null
+        Register-OwnTask $TunnelTaskName '-CheckTunnel' $logon 'после входа в Windows проверяет VPN и при смене IP сервера переподключает.'
         Write-Ok "Создано задание «$TunnelTaskName»: если после перезагрузки сервер не ответит, его IP будет узнан заново"
     } catch { Write-ErrDetail "Задание «$TunnelTaskName» не создалось" $_ }
 }
@@ -4280,6 +4434,7 @@ function Confirm-TunnelTask {
 # Что делает это задание. VPN выключен (службы туннеля нет) - ничего: выключенный человеком VPN не включается
 function Invoke-TunnelCheck {
     if (Test-StopOnly) { return }
+    if (-not (Test-TunnelRunning) -and (Get-PauseEnd 'VpnPause')) { Write-Log 'INFO' "После входа: VPN выключен$(Get-PauseText 'VpnPause') командой vpn - не трогаю"; return }
     for ($try = 1; $try -le 3; $try++) {
         if (-not (Test-TunnelWanted)) { Write-Log 'INFO' 'После входа: VPN был выключен - не включаю'; return }
         if ((Test-TunnelHealthy 30).Handshake) { Write-Log 'INFO' 'После входа: сервер VPN отвечает'; return }
@@ -4481,22 +4636,16 @@ function Switch-ServerIp {
     } finally { Exit-ApplyLock }
 }
 function Confirm-WatchTask {
-    if (Get-ScheduledTask -TaskPath $TaskPath -TaskName $WatchTaskOld -ErrorAction SilentlyContinue) { Unregister-ScheduledTask -TaskPath $TaskPath -TaskName $WatchTaskOld -Confirm:$false -ErrorAction SilentlyContinue }
     $t = Get-ScheduledTask -TaskPath $TaskPath -TaskName $WatchTaskName -ErrorAction SilentlyContinue
-    $want = (-not (Test-StopOnly) -and (Test-Path $F.Current)) -or (Get-PauseEnd 'StopPause') -or (Get-PauseEnd 'DnsPause')
+    $want = (-not (Test-StopOnly) -and (Test-Path $F.Current)) -or (Get-PauseEnd 'StopPause') -or (Get-PauseEnd 'DnsPause') -or (Get-PauseEnd 'VpnPause')
     if (-not $want -or @(Test-FolderSafe).Count) {          # о правах уже написало задание «VPN после входа»
         if ($t) { Unregister-ScheduledTask -TaskPath $TaskPath -TaskName $WatchTaskName -Confirm:$false -ErrorAction SilentlyContinue }
         return
     }
-    $arg = "-NoProfile -NonInteractive -ExecutionPolicy Bypass -WindowStyle Hidden -File `"$PSCommandPath`" -WatchTunnel"
-    if ($t -and "$(@($t.Actions)[0].Arguments)" -eq $arg) { return }
+    if (Test-OwnTask $t '-WatchTunnel') { return }
     try {
-        $act = New-ScheduledTaskAction -Execute (Join-Path $env:WINDIR 'System32\WindowsPowerShell\v1.0\powershell.exe') -Argument $arg
         $tr = New-ScheduledTaskTrigger -Once -At (Get-Date).AddMinutes($WatchMinutes) -RepetitionInterval (New-TimeSpan -Minutes $WatchMinutes)
-        $pr = New-ScheduledTaskPrincipal -UserId 'S-1-5-18' -LogonType ServiceAccount -RunLevel Highest
-        $set = New-ScheduledTaskSettingsSet -StartWhenAvailable -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -DontStopOnIdleEnd -ExecutionTimeLimit (New-TimeSpan -Minutes 5)
-        Register-ScheduledTask -TaskPath $TaskPath -TaskName $WatchTaskName -Action $act -Trigger $tr -Principal $pr -Settings $set `
-            -Description 'VPN-tools: если сервер VPN молчит, пробует его новый адрес; записывает обрывы; возвращает защиту, выключенную на время.' -Force -ErrorAction Stop | Out-Null
+        Register-OwnTask $WatchTaskName '-WatchTunnel' $tr 'если сервер VPN молчит, пробует его новый адрес; записывает обрывы; возвращает то, что выключено на время.'
         Write-Ok "Создано задание «$WatchTaskName»: раз в 10 минут проверяет связь с сервером"
     } catch { Write-ErrDetail "Задание «$WatchTaskName» не создалось" $_ }
 }
@@ -4515,13 +4664,12 @@ function Save-Shortcut ([string]$Path) {
     $l.Arguments = "/run /tn `"$TaskPath$OpenTaskName`""
     $l.WorkingDirectory = $Root
     $l.WindowStyle = 7                                    # свёрнуто: окно schtasks мелькает и закрывается
-    $l.IconLocation = "$(Join-Path $env:WINDIR 'System32\WindowsPowerShell\v1.0\powershell.exe'),0"
+    $l.IconLocation = "$PsExe,0"
     $l.Description = 'Открыть VPN-tools'
     $l.Save()
 }
 function Register-OpenTask {
-    $exe = Join-Path $env:WINDIR 'System32\WindowsPowerShell\v1.0\powershell.exe'
-    $act = New-ScheduledTaskAction -Execute $exe -Argument "-NoProfile -ExecutionPolicy Bypass -File `"$PSCommandPath`""
+    $act = New-ScheduledTaskAction -Execute $PsExe -Argument "-NoProfile -ExecutionPolicy Bypass -File `"$PSCommandPath`""
     $pr = New-ScheduledTaskPrincipal -UserId (Get-Me).Name -LogonType Interactive -RunLevel Highest
     # без предела времени: иначе Windows закрыла бы окно через 3 дня. Приоритет 5 - обычный, у заданий он понижен
     $set = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -DontStopOnIdleEnd -MultipleInstances Parallel -ExecutionTimeLimit ([TimeSpan]::Zero) -Priority 5
@@ -4538,6 +4686,10 @@ function Get-OpenTaskText { if (Get-OpenTask) { return 'включён' } else {
 function Get-OpenTaskProblem {
     $bad = @(Test-FolderSafe)
     if ($bad.Count) { return "скрипт могут изменить не только администраторы ($($bad -join ', ')), и подмена получила бы их права. Как исправить - README, «Установка»." }
+    return (Get-OtherUserText)
+}
+# Окно открыто не от той учётной записи, что вошла в Windows. Пусто - от той же
+function Get-OtherUserText {
     $me = (Get-Me).Name
     $who = "$((Get-CimInstance -ClassName Win32_ComputerSystem -ErrorAction SilentlyContinue).UserName)"
     if ($who -and $who -ne $me) { return "в Windows вошёл $who, а окно открыто от $me. Нужна одна и та же учётная запись." }
@@ -4549,7 +4701,7 @@ function Enable-OpenTask {
     Write-Ok 'Включено. Без вопроса Windows VPN-tools теперь открывают:'
     Write-Info "  - ярлык на рабочем столе или в папке программы, его можно копировать куда угодно на этом ПК;"
     Write-Info "  - файл $(Join-Path $Root 'VPN-tools.cmd');"
-    Write-Info '  - команда vpn, если она запускает этот файл.'
+    Write-Info '  - команда vpn (4-11).'
     Write-Info 'С вопросом по-прежнему: vpn-tools.ps1 напрямую и копия VPN-tools.cmd в другой папке.'
 }
 # 4-9
@@ -4564,7 +4716,7 @@ function Switch-OpenTask {
     }
     if ($ans -eq 'n') { Write-Ok 'Уже выключено'; return }
     Write-Info 'Windows перестанет спрашивать разрешение при каждом запуске VPN-tools. У других программ всё останется как было.'
-    Write-Info 'Цена: любая программа сможет открыть это окно без вопроса, но управлять им Windows ей не даст.'
+    Write-Info 'Цена: любая программа на этом ПК тоже сможет открыть его без вопроса. Обычная ничего этим не добьётся, а вредная может попробовать получить так права администратора.'
     $why = Get-OpenTaskProblem
     if ($why) { Write-Err "Нельзя: $why"; return }
     if (-not $ans -and -not (Confirm-Action 'Включить?')) { return }
@@ -4575,7 +4727,7 @@ function Invoke-OpenTaskOffer {
     if ((Get-State).OpenAsked -or (Get-OpenTask) -or (Get-OpenTaskProblem)) { return }
     Write-Host ''
     Write-Host '  Сделать ярлык VPN-tools на рабочем столе и открывать его без вопроса Windows «Разрешить приложению...»?' -ForegroundColor Cyan
-    Write-Info 'Для других программ ничего не изменится. Спрашиваю один раз; потом - пункт 4-9.'
+    Write-Info 'Цена: любая программа на этом ПК тоже сможет открыть его без вопроса. Спрашиваю один раз; передумать - пункт 4-9.'
     $yes = Confirm-Action 'Сделать?'
     Set-StateValue 'OpenAsked' $true
     if ($yes) { Enable-OpenTask }
@@ -4586,7 +4738,72 @@ function Confirm-OpenTask {
     if (-not $t) { return }
     $bad = @(Test-FolderSafe)
     if ($bad.Count) { Remove-OpenTask; Write-Warn "Запуск без вопроса UAC выключен: скрипт могут изменить не только администраторы ($($bad -join ', '))"; return }
-    if ("$(@($t.Actions)[0].Arguments)" -notlike "*`"$PSCommandPath`"*") { Register-OpenTask; Write-Ok 'Запуск без вопроса UAC: путь к скрипту обновлён' }
+    $a = @($t.Actions)[0]
+    if ("$($a.Arguments)" -notlike "*`"$PSCommandPath`"*" -or "$($a.Execute)" -ne $PsExe) { Register-OpenTask; Write-Ok 'Запуск без вопроса UAC: путь к скрипту обновлён' }
+}
+
+# ---------------- 4-11: включить и выключить команду vpn ----------------
+# Задание от SYSTEM умеет только on, off и restart. Запустить его может эта учётная запись, изменить - только администраторы
+$VpnTaskArgs = '-VpnCommand $(Arg0)'                  # вместо $(Arg0) Планировщик подставит то, с чем задание запустили
+# Файл лежит в папке Windows: там его сразу видят все окна и службы, и раньше, чем свою команду vpn из папки пользователя
+$VpnCmdFile  = Join-Path $env:WINDIR 'vpn.cmd'
+$VpnCmdText  = "@echo off`r`nrem VPN-tools, item 4-11: vpn on, vpn off 10, vpn status. Inside .cmd files: call vpn on`r`n`"$Root\VPN-tools.cmd`" %*`r`n"
+function Get-VpnTask { return (Get-ScheduledTask -TaskPath $TaskPath -TaskName $VpnTaskName -ErrorAction SilentlyContinue) }
+function Get-VpnCommandText { if (Get-VpnTask) { return 'включена' } else { return 'выключена' } }
+function Test-VpnCmd { try { return ([System.IO.File]::ReadAllText($VpnCmdFile) -ceq $VpnCmdText) } catch { return $false } }
+function Save-VpnCmd {
+    if ((Test-Path -LiteralPath $VpnCmdFile) -and -not (Test-OwnDoc $VpnCmdFile 'VPN-tools')) { throw "уже есть чужой файл $VpnCmdFile, его не трогаю" }
+    if ($Root -match '[^ -~]|%') { throw "в пути $Root не только латинские буквы, команда там не заработает" }
+    [System.IO.File]::WriteAllText($VpnCmdFile, $VpnCmdText, [System.Text.Encoding]::ASCII)
+    & icacls.exe $VpnCmdFile /setowner '*S-1-5-32-544' | Out-Null
+    & icacls.exe $VpnCmdFile /reset | Out-Null
+}
+function Enable-VpnCommand ([switch]$Quiet) {
+    try {
+        Save-VpnCmd
+        Register-OwnTask $VpnTaskName $VpnTaskArgs $null 'выполняет vpn on, vpn off и vpn restart для окон без прав администратора (пункт 4-11).' 15 Parallel
+        $t = Get-ComTask
+        $sid = (Get-Me).User.Value
+        $sd = $t.GetSecurityDescriptor(7) -replace "\([^()]*;$sid\)", ''      # владелец, группа, права - без прежних прав этой учётной записи
+        $t.SetSecurityDescriptor("$sd(A;;FRFX;;;$sid)", 0)
+    } catch { Write-ErrDetail 'Команда vpn не включилась' $_; Disable-VpnCommand; return }
+    if ($Quiet) { return }
+    Write-Ok 'Команда vpn включена. Работает во всех окнах PowerShell и cmd, в уже открытых тоже.'
+    Write-Info 'vpn on       включить и дождаться ответа сервера'
+    Write-Info 'vpn off 10   выключить на 10 минут, потом VPN включится сам; просто vpn off - пока не включишь'
+    Write-Info 'vpn restart  подключить заново'
+    Write-Info 'vpn status   on, off или wait: включён, но сервер молчит'
+    Write-Info 'В файлах .cmd пиши call vpn on. Коды выхода и примеры - README, «Команда vpn».'
+}
+function Disable-VpnCommand {
+    if (Get-VpnTask) { Unregister-ScheduledTask -TaskPath $TaskPath -TaskName $VpnTaskName -Confirm:$false -ErrorAction SilentlyContinue }
+    if (Test-OwnDoc $VpnCmdFile 'VPN-tools') { [void](Remove-StoreFile $VpnCmdFile) }
+}
+# 4-11
+function Switch-VpnCommand {
+    $ans = Pop-Line Answer                                   # 4-11-y - включить, 4-11-n - выключить: что бы ни было сейчас
+    Write-Head 'Команда vpn для других скриптов'
+    if (Get-VpnTask) {
+        if ($ans -eq 'n' -or (-not $ans -and (Confirm-Action 'Сейчас включена. Выключить?'))) { Disable-VpnCommand; Write-Ok 'Команда vpn выключена' }
+        elseif ($ans) { Enable-VpnCommand }
+        return
+    }
+    if ($ans -eq 'n') { Write-Ok 'Уже выключена'; return }
+    Write-Info 'Другие скрипты смогут включать и выключать VPN: vpn on, vpn off, vpn off 10. Из любого окна, без вопроса Windows.'
+    Write-Info 'Цена: любая программа на этом ПК сможет молча выключить VPN. Сайты «только через VPN» и тогда останутся закрыты.'
+    Write-Info 'В папке Windows появится файл vpn.cmd, три строки текста. 4-11-n его удалит.'
+    $why = Get-OpenTaskProblem
+    if ($why) { Write-Err "Нельзя: $why"; return }
+    if (-not $ans -and -not (Confirm-Action 'Включить?')) { return }
+    Enable-VpnCommand
+}
+# При запуске: папку сделали небезопасной - выключить, скрипт перенесли или поставили заново - починить
+function Confirm-VpnCommand {
+    $t = Get-VpnTask
+    if (-not $t) { return }
+    $bad = @(Test-FolderSafe)
+    if ($bad.Count) { Disable-VpnCommand; Write-Warn "Команда vpn выключена: скрипт могут изменить не только администраторы ($($bad -join ', '))"; return }
+    if (-not (Test-OwnTask $t $VpnTaskArgs) -or -not (Test-VpnCmd)) { Enable-VpnCommand -Quiet }
 }
 
 # Строка состояния аудита: последняя непустая (вторая строка отчёта auditpol пустая)
@@ -4773,6 +4990,8 @@ function Get-TargetVerdict ($On, $Off, [switch]$Named, $NameOff, [switch]$Direct
         $tun = @($On | Where-Object { $_.IsTun }).Count
         $tunOk = @($On | Where-Object { $_.IsTun -and $_.Ok }).Count
         $lost = @($On | Where-Object { $_.Rule -and -not $_.IsTun }).Count
+        $past = if ($Named) { @($On | Where-Object { -not $_.IsTun -and -not $_.Other -and -not $_.Rule }).Count } else { 0 }
+        if ($past) { $bad += "сайт сменил адрес: $past из $n нет в списках, туда он идёт НАПРЯМУЮ, мимо VPN. Обнови списки: 5-1-y; не помогло - добавь сам сайт: 2-1, способ 2" }
         if ($lost) { $bad += "в стоп-листе, но не идёт через VPN: $lost из $n адресов - не откроются и с VPN. Примени 2-9" }
         if ($tun -and $tunOk -eq $tun) { $good += 'с VPN открывается' }
         elseif ($tun) { $warn += "с VPN отвечает $tunOk из $tun адресов" }
@@ -4940,7 +5159,7 @@ function Test-Sites ($Sites) {
             $inTun  = @($f1.Res | Where-Object { $_.InTun }).Count
             $who = if ($facts.Count -gt 1) { "$($f1.Name): " } else { '' }
             if ($alive) {
-                $txt = if ($inStop -eq $n) { 'будет закрыт стоп-листом' } elseif ($inStop -eq 0) { 'пойдёт напрямую, через провайдера' } else { "закрыто $inStop из $n адресов - сайт может открыться частично" }
+                $txt = if ($f1.Named -or $inStop -eq $n) { 'будет закрыт стоп-листом' } elseif ($inStop -eq 0) { 'пойдёт напрямую, через провайдера' } else { "закрыто $inStop из $n адресов - сайт может открыться частично" }
                 Write-Info "${who}Прогноз без VPN: $txt"
             } else {
                 $txt = if ($inTun -eq $n) { 'пойдёт через VPN' } elseif ($inTun -eq 0) { 'пойдёт напрямую (адресов нет в туннель-листе)' } else { "через VPN пойдут $inTun из $n адресов" }
@@ -4993,7 +5212,8 @@ function Test-SitesOff ($Facts, $Stop, $Allowed) {
     # разбудить WSL заранее, чтобы VPN не ждал выключенным, пока она запускается
     if ((Get-GuestText) -match 'WSL' -and @($Facts | ForEach-Object { $_.Res } | Where-Object { $_.Rule }).Count) { try { [void](Invoke-Wsl 'echo rc=0') } catch { Write-Log 'DETAIL' "WSL: $($_.Exception.Message)" } }
     try {
-        if (Stop-Tunnel) {
+        Set-Pause 'VpnPause' $WatchMinutes                   # окно закроют посередине - VPN включится сам
+        if (Stop-Tunnel -Keep) {
             Start-Sleep -Seconds 2; Clear-DnsClientCache
             foreach ($f1 in $Facts) {
                 if ($f1.Named) { $f1.NameOff = @(Resolve-A $f1.Name).Count -eq 0 }
@@ -5008,6 +5228,7 @@ function Test-SitesOff ($Facts, $Stop, $Allowed) {
         Write-Info 'Включаю VPN обратно...'
         if (Start-Tunnel) { $h = Test-TunnelHealthy 60; if ($h.Ok) { Write-Ok 'VPN снова включён' } else { if (-not $h.Handshake) { $script:SwitchFail = 'VPN включён, но сервер пока не отвечает' }; Write-Warn "VPN включён, но: $($h.Message)" } }
         else { $script:SwitchFail = 'VPN не включился обратно: vpn' }
+        if (Test-TunnelRunning) { Clear-Pause 'VpnPause' }
     }
 }
 function Test-SitesOn ($Facts, $Stop, $Allowed) {
@@ -5121,7 +5342,8 @@ function Show-MyIp ([switch]$NoHead) {
 # =====================================================================
 # Кто, кроме администраторов, может изменить папку скрипта или сам скрипт (права или владелец)
 function Test-FolderSafe {
-    $risky = @('S-1-1-0', 'S-1-5-11', 'S-1-5-32-545', 'S-1-5-4', ([Security.Principal.WindowsIdentity]::GetCurrent().User.Value)) | Where-Object { $_ -ne 'S-1-5-18' }
+    # менять могут только SYSTEM, Администраторы, установщик Windows и «СОЗДАТЕЛЬ-ВЛАДЕЛЕЦ» (это заготовка для новых файлов)
+    $trusted = @('S-1-5-18', 'S-1-5-32-544', 'S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464', 'S-1-3-0')
     $bad = @()
     foreach ($p in (Get-GuardedPaths)) {
         $acl = Get-Acl -LiteralPath $p
@@ -5130,10 +5352,10 @@ function Test-FolderSafe {
             if ($ace.AccessControlType -ne 'Allow') { continue }
             if (([int]$ace.FileSystemRights -band 0xD0116) -eq 0) { continue }       # запись/дозапись/атрибуты, удаление, смена прав и владельца
             try { $sid = $ace.IdentityReference.Translate([Security.Principal.SecurityIdentifier]).Value } catch { continue }
-            if ($risky -contains $sid) { $bad += "${leaf}: $($ace.IdentityReference)" }
+            if ($trusted -notcontains $sid) { $bad += "${leaf}: $($ace.IdentityReference)" }
         }
         try { $own = $acl.GetOwner([Security.Principal.SecurityIdentifier]).Value } catch { $own = '' }
-        if ($risky -contains $own) { $bad += "${leaf}: владелец $($acl.Owner)" }
+        if ($trusted -notcontains $own) { $bad += "${leaf}: владелец $($acl.Owner)" }
     }
     return @($bad | Select-Object -Unique)
 }
@@ -5141,9 +5363,7 @@ function Test-FolderSafe {
 # Что проверяется и исправляется: папка, сам скрипт и запускатель
 function Get-GuardedPaths {
     $cmd = Join-Path $Root 'VPN-tools.cmd'
-    $list = @($Root, $PSCommandPath)
-    if (Test-Path -LiteralPath $cmd) { $list += $cmd }
-    return $list
+    return @(@($Root, $PSCommandPath) + @($cmd, $VpnCmdFile | Where-Object { Test-Path -LiteralPath $_ }))
 }
 
 # При запуске с меню: права вернуть такими, какие даёт Program Files (после копирования они часто остаются пользовательскими)
@@ -5203,6 +5423,8 @@ function Enable-Schedule {
         Write-Info 'Скрипт должен лежать в C:\Program Files\VPN-tools\. Уже там - исправь права: README, «Установка».'
         if (-not (Confirm-Action 'Всё равно создать задание (не рекомендуется)?')) { return }
     }
+    $who = Get-OtherUserText
+    if ($who) { Write-Err "Само обновляться не будет: $who Списки обновляй вручную: 5-1-y."; return }
     $days = @{ '1' = 'Monday'; '2' = 'Tuesday'; '3' = 'Wednesday'; '4' = 'Thursday'; '5' = 'Friday'; '6' = 'Saturday'; '7' = 'Sunday' }
     $day = Pop-Line Choice; $time = (Pop-Line Extra) -replace '\.', ':'       # 5-2-7-23:00-y
     while ($true) {
@@ -5219,11 +5441,11 @@ function Enable-Schedule {
         Write-Err 'Неверное время: часы и минуты через двоеточие'
     }
     $idle = Confirm-Apply 'Запускать, только когда ты не работаешь за ПК? (чтобы пауза в интернете не попала на звонок)'
-    $action = New-ScheduledTaskAction -Execute 'powershell.exe' -Argument "-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File `"$PSCommandPath`" -Auto"
+    $action = New-ScheduledTaskAction -Execute $PsExe -Argument "-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File `"$PSCommandPath`" -Auto"
     $trigger = New-ScheduledTaskTrigger -Weekly -DaysOfWeek $days[$d] -At $at
     $principalTask = New-ScheduledTaskPrincipal -UserId ([Security.Principal.WindowsIdentity]::GetCurrent().Name) -LogonType Interactive -RunLevel Highest
     $sp = @{ StartWhenAvailable = $true; ExecutionTimeLimit = (New-TimeSpan -Minutes 30); RunOnlyIfNetworkAvailable = $true
-             DontStopOnIdleEnd = $true; DontStopIfGoingOnBatteries = $true }        # не обрывать на середине: двинули мышь, отключили питание
+             DontStopOnIdleEnd = $true; DontStopIfGoingOnBatteries = $true; AllowStartIfOnBatteries = $true }        # не обрывать на середине: двинули мышь, отключили питание
     if ($idle) { $sp.RunOnlyIfIdle = $true; $sp.IdleDuration = (New-TimeSpan -Minutes 10); $sp.IdleWaitTimeout = (New-TimeSpan -Hours 4) }
     $settings = New-ScheduledTaskSettingsSet @sp
     try {
@@ -5233,15 +5455,17 @@ function Enable-Schedule {
     } catch { Write-ErrDetail "Не удалось создать задание" $_ }
 }
 
-# Задание, созданное версией 2.3 и раньше: Windows обрывала его, когда простой закончился или ПК перешёл на батарею
+# Задание, созданное прошлыми версиями: Windows не запускала его от батареи и обрывала, когда простой закончился
 function Repair-Schedule {
     $t = Get-ScheduledTask -TaskPath $TaskPath -TaskName $TaskName -ErrorAction SilentlyContinue
     if (-not $t) { return }
-    if (-not $t.Settings.StopIfGoingOnBatteries -and -not $t.Settings.IdleSettings.StopOnIdleEnd) { return }
-    $t.Settings.StopIfGoingOnBatteries = $false
-    $t.Settings.IdleSettings.StopOnIdleEnd = $false
+    $x = $t.Settings
+    if (-not $x.DisallowStartIfOnBatteries -and -not $x.StopIfGoingOnBatteries -and -not $x.IdleSettings.StopOnIdleEnd) { return }
+    $x.DisallowStartIfOnBatteries = $false
+    $x.StopIfGoingOnBatteries = $false
+    $x.IdleSettings.StopOnIdleEnd = $false
     $t | Set-ScheduledTask -ErrorAction Stop | Out-Null
-    Write-Ok 'Автообновление исправлено: Windows больше не прервёт его на середине'
+    Write-Ok 'Автообновление исправлено: работает и от батареи, на середине Windows его не прервёт'
 }
 
 function Disable-Schedule {
@@ -5542,7 +5766,7 @@ function Edit-SecretDomains ([string]$Kind) {
             $d = ConvertTo-HostName $tok
             if ($d -notmatch '^([a-z0-9-]+\.)+[a-z0-9-]{2,}$') { Write-Host "  [X]  Не похоже на домен: $tok" -ForegroundColor Red; continue }
             if ($list -contains $d) { Write-Host "       $d - уже есть"; continue }
-            $ips = if ($sys -or $tr.Count) { @(Resolve-Multi $d $tr -UseSystem:$sys) } else { @() }
+            $ips = if ($sys -or $tr.Count) { @((Resolve-Many @($d) $tr -UseSystem:$sys).Ips[$d]) } else { @() }
             if ($ips.Count) {
                 Set-DnsCacheEntry $cache $d $ips
                 Write-Host "  [OK] $d : $($ips -join ', ')" -ForegroundColor Green
@@ -5872,6 +6096,7 @@ function Invoke-RouterDnsAdvice ($Resolver) {
         Set-RouterDns -Ask
     }
     if ((Get-RouterDns) -eq 'yes') { Write-Info 'DNS шифрует роутер - по твоему ответу, скрипт это не проверял (поменять - 4-7-1)'; return }
+    if ((Get-RouterDns) -eq 'unknown') { Add-Note 'Шифрует ли роутер DNS в этой сети, не сказано (сеть новая, или подключилась вторая - Wi-Fi)' '4-7-1-y, если шифрует; если нет - 4-2-3'; return }
     Add-Note 'DNS не шифруется: в Windows не настроено, а про роутер нет ответа «да» - провайдер видит, какие сайты ты открываешь' '4-2-3 (шифрованный через VPN), шифрование на адаптере, или DoH на роутере (потом 4-7-1 = да)'
 }
 
@@ -6110,9 +6335,6 @@ function Invoke-FullCheck {
         elseif ($c.Known) { Write-Ok "Рядом включён туннель «$n»: общих адресов с VPN-tools нет, не мешает" }
         else { Write-Info "Рядом включён туннель «$n», его адреса узнать не вышло" }
     }
-    if (@(Get-NetFirewallRule -Group 'VPN-only (Amnezia)' -ErrorAction SilentlyContinue).Count) {
-        Add-Note 'Остались правила старого скрипта vpn-only-firewall' '7-9 (полный сброс) их удалит'
-    }
 
     Write-Head '2. Брандмауэр Windows'
     $prof = @()
@@ -6141,7 +6363,7 @@ function Invoke-FullCheck {
     }
     if (Test-BasePending) { Add-Note 'Импортированный конфиг ещё ни разу не подключился, работает прежний' '2-9 (применить новый)' }
     $aw = Get-AwgStatus
-    if (-not (Test-TunnelRunning)) { Add-Note 'VPN выключен' 'vpn (включить)' }
+    if (-not (Test-TunnelRunning)) { Add-Note "VPN выключен$(Get-PauseText 'VpnPause')$(if (Get-PauseEnd 'VpnPause') { ', потом включится сам' })" 'vpn (включить)' }
     elseif (-not (Test-FreshHandshake $aw)) {
         Add-Issue 'VPN включён, но сервер не отвечает' 'раз в 10 минут скрипт сам пробует новый адрес сервера; не ждать - vpn два раза (выключить и включить); не помогло - свежий конфиг: 4-1'
     } else {
@@ -6159,6 +6381,8 @@ function Invoke-FullCheck {
     Write-Head '4. Сайты через VPN (туннель-лист)'
     if ($st.TunnelCount) { Write-Ok "Подсетей: $($st.TunnelCount), применено $($st.TunnelUpdated)" } else { Add-Note 'Туннель-лист ещё не собирался' '2-9-y (применить)' }
     Write-Info (Get-SourcesText $F.TunUrl $F.TunSource $F.MyDomains $F.MyIps)
+    $age = @(foreach ($x in $F.TunSource, $F.StopList) { if (Test-Path $x) { [int]((Get-Date) - (Get-Item $x).LastWriteTime).TotalDays } }) | Sort-Object -Descending | Select-Object -First 1
+    if ($age -gt 21) { Add-Note "Списки не обновлялись дней: $age. Сайты успели сменить адреса" '5-1-y (обновить)' }
     if (-not (Test-Path $F.TunUrl)) { Add-Note 'Не задана ссылка на список сайтов для VPN' '2-3-1 (готовый список)' }
     Write-Info "Системный DNS для своих доменов: $(Get-SystemDnsText) (4-7-2)"
     Write-SecretGap 'Tunnel'
@@ -6704,7 +6928,7 @@ function Remove-OwnFiles {
 
     $files = @()
     $files += @($F.Values)
-    $files += @("$($F.TunSource).bak", "$($F.StopList).bak", "$($F.Current).swap")
+    $files += @("$($F.TunSource).bak", "$($F.StopList).bak", "$($F.TunSource).swap", "$($F.StopList).swap", "$($F.State).bak", "$($F.State).new")
     if (Test-Path -LiteralPath $SecureDir) { $files += @(Get-ChildItem -LiteralPath $SecureDir -File -Force | ForEach-Object { $_.FullName }) }
     if (Test-Path -LiteralPath $DataDir) { $files += @(Get-ChildItem -LiteralPath $DataDir -Filter 'dns-backup.json*' -File -Force | ForEach-Object { $_.FullName }) }
     if (Test-Path -LiteralPath $ImportDir) { $files += @(Get-ChildItem -LiteralPath $ImportDir -Filter '*.conf' -File -Force | ForEach-Object { $_.FullName }) }
@@ -6733,7 +6957,8 @@ function Invoke-FullResetSteps ([switch]$All) {
     if (Get-TunnelService) { if (Remove-Tunnel) { Write-Ok 'VPN отключён, его служба удалена' } }
     Remove-StopNames 'off'
     if (Get-OpenTask) { Remove-OpenTask; Write-Ok 'Запуск без вопроса UAC и его ярлыки убраны' }
-    foreach ($tn in @($TaskName, $RetryTaskName, $AdapterTaskName, $TunnelTaskName, $WatchTaskName, $WatchTaskOld, $PauseTaskName, $GuardTaskName)) {
+    if ((Get-VpnTask) -or (Test-OwnDoc $VpnCmdFile 'VPN-tools')) { Disable-VpnCommand; Write-Ok 'Команда vpn убрана' }
+    foreach ($tn in @($TaskName, $RetryTaskName, $AdapterTaskName, $TunnelTaskName, $WatchTaskName, $PauseTaskName, $VpnTaskName, $GuardTaskName)) {
         if (-not (Get-ScheduledTask -TaskPath $TaskPath -TaskName $tn -ErrorAction SilentlyContinue)) { continue }
         if ($tn -eq $GuardTaskName -and (Test-LockdownActive)) { continue }          # блокировка не снялась - страховка ещё нужна
         Unregister-ScheduledTask -TaskPath $TaskPath -TaskName $tn -Confirm:$false
@@ -6746,13 +6971,16 @@ function Invoke-FullResetSteps ([switch]$All) {
         $fd = $sch.GetFolder("\$fName")
         if ($fd.GetTasks(1).Count -eq 0 -and $fd.GetFolders(0).Count -eq 0) { $sch.GetFolder('\').DeleteFolder($fName, 0); Write-Ok "Папка «$fName» в Планировщике удалена" }
     } catch { }
-    foreach ($g in @($StopGroup, $SysGroup, 'VPN-only (Amnezia)')) {
+    foreach ($g in @($StopGroup, $SysGroup)) {
         $r = @(Get-NetFirewallRule -Group $g -ErrorAction SilentlyContinue)
         if ($r.Count) { $r | Remove-NetFirewallRule; Write-Ok "Удалены правила «$g»: $($r.Count)" }
     }
     $n = Remove-WslRules
     if ($n) { Write-Ok "Удалены правила для WSL: $n" }
-    if (Test-Path $F.DnsBackup) { Restore-Dns -NoPrompt } else { Write-Info 'Прежних настроек DNS нет (DNS скрипт не менял)' }
+    $lost = -not (Test-Path $F.DnsBackup) -and (Get-DnsVariant) -ne 1            # папку data удаляли: прежние настройки неизвестны
+    if ($lost) { foreach ($a in (Get-PhysicalAdapters)) { [void](Restore-AdapterDns ([pscustomobject]@{ Alias = $a; Static = ''; IPv6 = $false })) } }
+    if ((Test-Path $F.DnsBackup) -or $lost) { Restore-Dns -NoPrompt } else { Write-Info 'DNS в Windows сейчас настраивает она сама - возвращать нечего' }
+    if ($lost -and -not @(Get-PhysV6On).Count) { Write-Warn 'IPv6 на сетевых картах выключен. Выключал не ты, а VPN-tools - включи: 4-5-y' }
     Restore-DohTemplates -All
     foreach ($al in @(Get-StateList 'V6Off')) {
         Enable-NetAdapterBinding -Name $al -ComponentID ms_tcpip6 -ErrorAction SilentlyContinue
@@ -6764,7 +6992,7 @@ function Invoke-FullResetSteps ([switch]$All) {
             Write-Ok "$($s.Name): автозапуск возвращён"
         }
     }
-    $del = @($F.State, $F.Outages, $F.StopNames, $F.Settings, "$($F.Settings).bak", "$($F.Settings).broken", $F.DnsCache, $F.TunSource, "$($F.TunSource).bak", "$($F.StopList).bak", $F.Current, $F.Previous, $F.New, "$($F.Current).swap",
+    $del = @($F.State, "$($F.State).bak", "$($F.State).new", $F.Outages, $F.StopNames, $F.Settings, "$($F.Settings).bak", "$($F.Settings).broken", $F.DnsCache, $F.TunSource, "$($F.TunSource).bak", "$($F.StopList).bak", $F.Current, $F.Previous, $F.New, "$($F.TunSource).swap", "$($F.StopList).swap",
              (Join-Path $AwgStoreDir "$TunnelName.conf.dpapi"), (Join-Path $AwgStoreDir "$TunnelName.conf"))
     $del += @(Get-ChildItem -Path $DataDir -Filter 'dns-backup.json*' -File -ErrorAction SilentlyContinue | ForEach-Object { $_.FullName })
     $n = 0
@@ -6797,8 +7025,8 @@ function Invoke-FullResetSteps ([switch]$All) {
     }
     Write-Host '  [OK] Файлы VPN-tools удалены. Скрипт закроется через 3 секунды.' -ForegroundColor Green
     Write-Host '       AmneziaWG остаётся. Удалить его: winget uninstall --id Amnezia.AmneziaWG --exact'
-    Start-Process -FilePath (Join-Path $env:WINDIR 'System32\cmd.exe') -WorkingDirectory $env:TEMP -WindowStyle Hidden `
-        -ArgumentList "/c timeout /t 3 /nobreak >nul & ${delCmd}rmdir `"$Root`""
+    Start-Process -FilePath (Join-Path $env:WINDIR 'System32\cmd.exe') -WorkingDirectory $env:windir -WindowStyle Hidden `
+        -ArgumentList "/c `"$Sys32\timeout.exe`" /t 3 /nobreak >nul & ${delCmd}rmdir `"$Root`""
     Start-Sleep -Seconds 1
     exit
 }
@@ -6965,7 +7193,7 @@ VPN-tools - справка
     5-1-y,3  несколько пунктов подряд, через запятую. Ошибка в строке - не запускается ничего. Esc останавливает между
              пунктами, в конце - итог по каждому. Удаление и сброс всегда спрашивают сами.
   Слова (работают в любом разделе)
-    vpn      включить или выключить VPN
+    vpn      включить или выключить VPN. Точнее: vpn on, vpn off, vpn off 10 (на 10 минут), vpn restart (подключить заново)
     test     3,6-4-y,copy: проверить всё, потом три сайта с VPN и без него, отчёт - в буфер обмена
     copy     скопировать всё, что на экране с запуска или с последней очистки. В тексте могут быть твои сайты и IP
     c  очистить экран    cl  очистить журнал    m  мастер    h  справка    q  выход
@@ -6976,6 +7204,7 @@ VPN-tools - справка
                        DNS идут через туннель. Сервер молчит - пробует все его адреса, VPN остаётся включённым и ждёт.
                        Раз в 10 минут задание «Присмотр за VPN» проверяет, не сменился ли адрес сервера.
                        1-y или vpn-y - подключить заново, 1-n - выключить: что бы ни было сейчас.
+                       vpn off 10 - выключить на 10 минут. Потом VPN включится сам, даже если окно закрыто.
                        Выключать и включать можно и в окне AmneziaWG: скрипт это заметит и переспросит.
   2 Сайты              Что идёт через VPN, а что без VPN закрыто. Подробно - зайди в раздел и нажми H.
   3 Проверить всё      Программы, брандмауэр, VPN, списки, адаптеры, DNS, IPv6, внешний IP. У каждой проблемы - номер
@@ -6990,8 +7219,9 @@ VPN-tools - справка
   8 Файл hosts         Свои имена для адресов: домашние сайты, NAS. Действует при любом DNS, с VPN и без него. Открывается в
                        Блокноте, прежний файл сохраняется, ошибки в строках скрипт покажет.
 
-  Вверху экрана: VPN, защита сайтов «только через VPN», DNS и списки. Зелёное - в порядке. Красные и жёлтые строки со
-  знаками !!! - то, на что надо обратить внимание, с номером пункта. В режиме «только стоп-лист» (4-8) пункты про VPN скрыты.
+  Вверху экрана: VPN, через какую сетевую карту идёт обычный интернет, защита сайтов «только через VPN», DNS и списки.
+  Зелёное - в порядке. Красные и жёлтые строки со знаками !!! - то, на что надо обратить внимание, с номером пункта.
+  В режиме «только стоп-лист» (4-8) пункты про VPN скрыты.
 '@
     $h['sites'] = @'
 2 Сайты - справка
@@ -7032,7 +7262,8 @@ VPN-tools - справка
 
   Как закрыты сайты «только через VPN». Правила Брандмауэра Windows (группа «VPN-tools: стоп-лист») запрещают соединения с их
   адресами через сетевые карты. Имена этих сайтов Windows спрашивает только через VPN (DNS 9.9.9.10 и 94.140.14.140), поэтому
-  без VPN сайт не найдётся, даже если переехал на новый адрес. Браузер со своим «безопасным DNS» таблицу имён обходит.
+  без VPN сайт не найдётся, даже если переехал на новый адрес. А с VPN новый адрес пойдёт мимо него, пока не обновишь
+  списки: 5-1. Увидеть это можно в «Проверить сайт» (6). Браузер со своим «безопасным DNS» таблицу имён обходит.
   Файрвол антивируса (ESET и другие) может отменить правила Windows: тогда вверху красная строка.
 '@
     $h['settings'] = @'
@@ -7042,9 +7273,11 @@ VPN-tools - справка
     Или вставь путь: правой кнопкой по файлу -> «Копировать как путь». Прежний рабочий файл сохраняется: новый сервер не
     ответил - скрипт вернёт прежний, а новый оставит в data\secure\base-failed.conf.
   2 DNS
-    1 Как в настройках Windows. Возвращает DNS, IPv6 и политику, какие были до скрипта.
+    1 Как в настройках Windows. Возвращает DNS и политику, какие были до скрипта. Лучший вариант, если DNS шифрует роутер
+      или нужны домашние имена, которые знает только он. IPv6 остаётся выключенным, пока стоит стоп-лист: включить - 4-5-y.
     2 Шифрованный, напрямую. Провайдер не видит, какие сайты ты ищешь, но видит, к какому DNS ты обращаешься.
-    3 Шифрованный, через VPN (рекомендуется). Если VPN завис или выключен, Windows спросит запасные серверы напрямую.
+    3 Шифрованный, через VPN. Лучший вариант, если роутер DNS не шифрует. VPN завис или выключен - Windows спросит запасные
+      серверы напрямую.
     В вариантах 2 и 3 Windows не обращается к DNS без шифрования ни через какой адаптер (политика DoHPolicy = 3), порт 53
     закрыт, новый адаптер получает тот же DNS сам. ПК идёт мимо DNS роутера: имена домашних устройств не находятся, их
     можно вписать в файл hosts (пункт 8 главного меню).
@@ -7059,17 +7292,22 @@ VPN-tools - справка
     A - авто: все физические, и новые тоже. Номера - вручную. [x] защищается, [*] выбран, но сейчас выключен, [ ] не выбран.
     Адаптеры VPN не трогаются никогда.
   7 DNS роутера
-    1 - шифрует ли роутер DNS (AdGuard Home и т.п.): скрипт этого не видит. Ответ действует в той сети, где дан.
+    1 - шифрует ли роутер DNS (AdGuard Home и т.п.): скрипт этого не видит. Ответ действует
+        в той сети, где дан, а кабель и Wi-Fi одного роутера - две разные: подключи оба и набери 4-7-1-y один раз.
     2 - узнавать ли адреса своих сайтов ещё и через него. A - только если DNS шифруется, Y - да, N - нет.
   8 Режим работы
     VPN и стоп-лист или только стоп-лист: тогда VPN любой другой, а скрипт только закрывает сайты без VPN.
   9 Ярлык и запуск без вопроса Windows
     Задание Планировщика «Open VPN-tools» открывает окно сразу с правами администратора. Без вопроса сработают ярлык,
-    VPN-tools.cmd в папке программы и команда vpn, которая запускает этот файл. С вопросом - vpn-tools.ps1 напрямую и копия
-    VPN-tools.cmd в другой папке.
+    VPN-tools.cmd в папке программы и команда vpn (11). С вопросом - vpn-tools.ps1 напрямую и копия VPN-tools.cmd в другой
+    папке.
   10 Защита внутри WSL
     Есть, только если установлена WSL (Linux в Windows). Обычные правила на неё и на Docker не действуют, поэтому ставятся
     отдельные: сайты «только через VPN» закрыты там всегда, даже при включённом VPN. Y - закрыть, N - не трогать.
+  11 Команда vpn для других скриптов
+    vpn on, vpn off, vpn off 10, vpn restart и vpn status в любом окне и в других скриптах, без вопроса Windows.
+    Команда ничего не спрашивает, ждёт результата и возвращает код выхода: 0 - готово. Просто vpn открывает это окно.
+    Цена: любая программа на этом ПК сможет молча выключить VPN. Сайты «только через VPN» и тогда закрыты. Подробно - README.
 '@
     $h['update'] = @'
 5 Обновить списки - справка
@@ -7134,9 +7372,17 @@ function Open-Readme {
     if (Test-Path 'Registry::HKEY_CLASSES_ROOT\.md') { Open-UserFile $rd } else { Start-Process notepad.exe -ArgumentList "`"$rd`"" }
 }
 
+# Через что идёт обычный интернет. Запасной DNS никогда не бывает в туннеле, поэтому маршрут к нему и есть прямой путь
+function Get-DirectText { return (Get-Snap 'прямой путь' { Find-DirectText }) }
+function Find-DirectText {
+    $a = "$((Find-NetRoute -RemoteIPAddress $DnsReserve[0] -ErrorAction SilentlyContinue | Where-Object { $_.InterfaceAlias } | Select-Object -First 1).InterfaceAlias)"
+    if (-not $a) { return 'сети нет' }
+    $more = @(Get-GatewayAdapters | Where-Object { $_.Name -ne $a -and $_.Name -ne $TunnelName -and $_.Description -notmatch $TunnelPattern } | ForEach-Object { $_.Name })
+    return "$a$(if (Test-OtherAdapter $a) { ' - это другой VPN' })$(if ($more.Count) { ". Подключены ещё: $($more -join ', ')" })"
+}
 function Get-VpnStateText {
     $aw = Get-AwgStatus
-    if (-not $aw.Up) { if ($aw.Running) { return 'СЛУЖБА НЕ ОТВЕЧАЕТ' } else { return 'выключен' } }
+    if (-not $aw.Up) { if ($aw.Running) { return 'СЛУЖБА НЕ ОТВЕЧАЕТ' } else { return "выключен$(Get-PauseText 'VpnPause')" } }
     if (Test-FreshHandshake $aw) { return "подключён, сервер ответил $($aw.HandshakeAge) с назад" }
     return 'СЕРВЕР НЕ ОТВЕЧАЕТ, жду его'
 }
@@ -7200,6 +7446,8 @@ function Show-Header {
         $near = @(Get-OtherTunnels)
         Write-HeadLine 'VPN' "$vpn$(if ($near.Count) { ". Рядом включён $($near -join ', ')" })" $(if ($vpn -like 'подключён*') { 'Green' } else { 'Yellow' })
     }
+    $net = Get-DirectText
+    Write-HeadLine 'Интернет' $net $(if ($net -eq 'сети нет') { 'Yellow' } else { 'Gray' })
     $stop = Get-StopStateText
     Write-HeadLine 'Защита' $stop $(if ($fwBad -or $stop -cmatch '^(ВЫКЛЮЧЕНА|НЕ РАБОТАЕТ)') { 'Red' } elseif ($stop -eq 'не настроена') { 'Yellow' } else { 'Green' })
     $v6 = @(Get-PhysV6On).Count
@@ -7221,7 +7469,7 @@ function Show-Header {
     if ($stop -clike 'ВЫКЛЮЧЕНА*') { Write-Host "  !!! Сайты «только через VPN» сейчас открываются и без VPN$(if (Get-PauseEnd 'StopPause') { ", защита включится сама$(Get-PauseText 'StopPause' 'в')" }). Включить сейчас: 2-7-y !!!" -ForegroundColor Red }
     if ($fwBad) { Write-Host "  !!! ЗАЩИТА НЕ РАБОТАЕТ: $(Get-FirewallBadText). Что делать: 3 !!!" -ForegroundColor White -BackgroundColor Red }
     $open = Get-Snap 'незащищённый адаптер' { Get-UnprotectedAdapter }
-    if ($open) { Write-Host "  !!! К сети подключён «$open», а защиты на нём нет. Исправить: 4-6-a !!!" -ForegroundColor Red }
+    if ($open) { Write-Host "  !!! К сети подключён «$open», а защиты на нём нет. Исправить: $(if (@(Get-HardwareAdapters | ForEach-Object { $_.Name }) -contains $open) { '4-6-a' } else { '4-6, выбрать его номер' }) !!!" -ForegroundColor Red }
     if (-not (Test-Path $F.Settings) -and -not (Test-Path $F.Base)) { Write-Host '  Первый запуск? Набери M: мастер проведёт по всей настройке.' -ForegroundColor Yellow }
 }
 
@@ -7280,7 +7528,7 @@ function Open-Submenu ([string]$Key) {
 #   c - вариант, x - второй вариант, a - ответ да или нет. Нет в таблице - пункт всегда спрашивает сам (удаление, сброс)
 $YesNoRx = '(?<a>y|yes|н|д|да|n|no|т|нет)'
 $TailRx = @{
-    '0-1' = "^$YesNoRx$", ''
+    '0-1' = "^$YesNoRx$", '^(?<c>on|restart|щт|куыефке)$', '^(?<c>off|щаа)(-(?<x>\d{1,4}))?$'
     '0-6' = "^$YesNoRx$", "^(?<c>[1-5]|.*[.:].*?)(-$YesNoRx)?$"
     '2-1' = "^(?<c>.*[.:].*?)(-(?<x>[1-4]))?(-$YesNoRx)?$", ''
     '2-2' = "^(?<c>\d{1,3}|.*[.:].*?)(-(?<x>[12]))?(-$YesNoRx)?$", ''
@@ -7300,6 +7548,7 @@ $TailRx = @{
     '4-8' = '^(?<c>[12])$', ''
     '4-9' = "^$YesNoRx$", ''
     '4-10' = "^$YesNoRx$", ''
+    '4-11' = "^$YesNoRx$", ''
     '5-1' = "^$YesNoRx$", ''
     '5-2' = "^(?<c>[1-7])-(?<x>\d{1,2}[:.]\d\d)(-$YesNoRx)?$", ''
     '5-3' = "^$YesNoRx$", ''
@@ -7312,12 +7561,12 @@ $TailRx = @{
 }
 # Как это выглядит - для подсказки, если дописали не то
 $TailHint = @{
-    '0-1' = 'y - подключить заново, n - выключить'
+    '0-1' = 'y - подключить заново, n - выключить; vpn off 10 - выключить на 10 минут'
     '0-6' = 'номер сайта или сам сайт: 6-4-y, 6-example.com-y'; '2-1' = 'сайт и как его открывать: 2-1-example.com-2-y'
     '2-2' = 'номер сайта и 1 или 2: 2-2-5-1-y'; '2-3' = '1 или 2'; '2-4' = '1 или 2'; '2-5' = 'номер файла: 2-5-1-y'; '2-6' = 'y - применить сразу после правки'
     '2-7' = 'минуты: 2-7-45; 0 - пока не включишь сам; y - включить'; '2-9' = 'y'; '4-1' = 'y - подключить сразу'; '4-2' = '1, 2 или 3'; '4-3' = 'y - перезапустить VPN сразу'
     '4-4' = '1 или 2'; '4-5' = 'y - включить, n - выключить'; '4-6' = 'a или номера через плюс: 4-6-1+3'; '4-7' = '4-7-1-y или 4-7-2-a'; '4-8' = '1 или 2'
-    '4-9' = 'y - включить, n - выключить'; '4-10' = 'y - закрыть, n - не трогать'; '5-1' = 'y'; '5-2' = 'день и время: 5-2-7-23:00-y'; '5-3' = 'y'; '7-1' = 'y - исправлять без вопросов'; '7-10' = 'y - перейти на другой адрес сервера'
+    '4-9' = 'y - включить, n - выключить'; '4-10' = 'y - закрыть, n - не трогать'; '4-11' = 'y - включить, n - выключить'; '5-1' = 'y'; '5-2' = 'день и время: 5-2-7-23:00-y'; '5-3' = 'y'; '7-1' = 'y - исправлять без вопросов'; '7-10' = 'y - перейти на другой адрес сервера'
     '7-2' = 'минуты: 7-2-45; y - вернуть шифрованный'; '7-6' = '1 или 2'; '7-7' = '1 или 2'; '7-8' = 'y'
 }
 # n сразу после номера отменяет пункт целиком: ничего не скачивается и не меняется
@@ -7359,7 +7608,7 @@ function Find-Absolute ([string]$Text) {
 # Разобрать ввод. $Path - текущий раздел ('' - главное меню). В разделе в строке уже стоит его номер, например «2-»:
 #   «2-9-y» - пункт 9 этого раздела; стёр «2-» и набрал «5-1» - пункт 1 раздела 5, «3» - пункт 3 главного меню
 function Split-MenuInput ([string]$Text, [string]$Path) {
-    $c = "$Text" -replace '\s', ''
+    $c = (Join-VpnWords $Text) -replace '\s', ''
     $own = $Path -and $c -match "^$Path-(.*)$"
     $rest = if ($own) { $Matches[1] } else { $c }
     if (-not $rest) { return (New-Input 'empty') }
@@ -7371,7 +7620,7 @@ function Split-MenuInput ([string]$Text, [string]$Path) {
         '^(m|ь)$'                  { 'wizard' }
         '^(cl|сд)$'                { 'clearlog' }
         '^(copy|сщзн)$'            { 'copy' }
-        '^(vpn|мзт)(-(y|n|н|т))?$' { 'vpn' }
+        '^(vpn|мзт)(-.+)?$'        { 'vpn' }
         '^(test|тест|еуые)$'       { 'test' }
     }
     if ($word -eq 'vpn') { return (Find-MenuItem '0' ($rest -replace '^\D+?(?=-|$)', '1')) }
@@ -7465,16 +7714,18 @@ function Show-Menu ([string]$Title, $Items, [string[]]$Intro, [switch]$Main, [st
 
 # ---------------- очередь: «5-1-y,3,6-4-y,copy» ----------------
 $PlanTest = @('3', '6-4-y')          # что значит слово test; copy добавляется в самый конец очереди
+# «vpn off 10» -> «vpn-off-10»: пробел в строке разделяет пункты
+function Join-VpnWords ([string]$Text) { return ($Text -replace '(?i)(vpn|мзт)\s+(?=(on|off|restart|щт|щаа|куыефке)(\W|$))', '$1-' -replace '(?i)((?:vpn|мзт)-(?:off|щаа))\s+(?=\d{1,4}(?![\d-]))', '$1-') }
 # Разбить строку на шаги. Пусто - это обычный ввод, не очередь
 function Split-Plan ([string]$Text, [string]$Path) {
-    $t = "$Text".Trim() -replace '\s*-\s*', '-'
+    $t = (Join-VpnWords $Text).Trim() -replace '\s*-\s*', '-'
     # забыли сменить раскладку: на клавише с запятой - «б»
     $t = $t -replace '(?i)[б?](?=\d-\d|\d(?:[б?,;\s]|$)|copy|сщзн|test|тест|еуые|vpn|мзт|[qй]$)', ','
     $p = @($t -split '[,;\s]+' | Where-Object { $_ })
     $isTest = { param($x) $x -match '^(\d-)?(test|тест|еуые)$' }
     if ($p.Count -lt 2 -and -not ($p.Count -and (& $isTest $p[0]))) { return }
     # только пробелы и что-то непохожее на номера - это не очередь
-    if ($t -notmatch '[,;]' -and @($p | Where-Object { $_ -notmatch '^(\d(-.+)?|\d?-?(copy|сщзн|test|тест|еуые|(vpn|мзт)(-[ynнт])?|c|с|q|й))$' }).Count) { return }
+    if ($t -notmatch '[,;]' -and @($p | Where-Object { $_ -notmatch '^(\d(-.+)?|\d?-?(copy|сщзн|test|тест|еуые|(vpn|мзт)(-[ynнт]|-\p{L}{2,}(-\d+)?)?|c|с|q|й))$' }).Count) { return }
     $out = @(); $test = $false
     foreach ($x in $p) { if (& $isTest $x) { $test = $true; $out += $PlanTest } else { $out += $x } }
     if ($test) {                                   # отчёт копируется последним: в него попадёт всё, что было в очереди
@@ -7522,7 +7773,7 @@ function Invoke-Plan ([string[]]$Steps, [string]$Path) {
     $plan = @(foreach ($x in $Steps) { Resolve-PlanStep $x $(if ($k++ -eq 0) { $Path } else { '' }) })
     $bad = @($plan | Where-Object { $_.Why })
     if ($bad.Count) {
-        foreach ($b in $bad) { Write-Err "«$($b.Text)» - $($b.Why)" }
+        foreach ($b in $bad) { Write-Host "  [X]  «$($b.Text)» - $($b.Why)" -ForegroundColor Red }          # не в журнал: тут может быть сайт из 2-4
         Write-Info 'Ничего не запущено. Поправь строку и введи снова.'
         return
     }
@@ -7581,7 +7832,7 @@ function Invoke-Menu ([string]$Title, $Items, [string]$Help, [string[]]$Intro = 
             continue
         }
         $in = Split-MenuInput $c $Path
-        if ($in.Why) { Write-Warn "«$c»: $($in.Why)"; continue }
+        if ($in.Why) { Write-Host "  [!]  «$c»: $($in.Why)" -ForegroundColor Yellow; continue }
         if ($in.Kind -eq 'empty') { Clear-MenuCache; $part = 'full'; continue }          # просто Enter - показать меню со свежим состоянием
         if ($in.Kind -eq 'item') { if (Invoke-Answered $in) { $part = Get-MenuPart $in.Id $in.Answer }; continue }        # после пункта остаёмся в своём разделе
         if ($in.Kind -eq 'section') {
@@ -7605,7 +7856,7 @@ $VpnMode  = { -not (Test-StopOnly) }
 
 # Что делает пункт: до трёх строк, печатаются при запуске пункта - его могли набрать, не заходя в раздел
 $ItemNotes = @{
-    '0-1' = @('Включает или выключает VPN. Сервер молчит - скрипт пробует все его адреса и ждёт.', 'Без VPN сайты «только через VPN» закрыты, остальные идут напрямую.', 'Одной строкой: 1-y (или vpn-y) - подключить заново, 1-n - выключить.')
+    '0-1' = @('Включает или выключает VPN. Сервер молчит - скрипт пробует все его адреса и ждёт.', 'Без VPN сайты «только через VPN» закрыты, остальные идут напрямую.', 'Одной строкой: 1-y - подключить заново, 1-n - выключить, vpn off 10 - выключить на 10 минут.')
     '0-3' = @('Проверяет программы, брандмауэр, VPN, списки, адаптеры, DNS и внешний IP. Ничего не меняет.', 'Итог и что нажать - в самом конце.')
     '0-6' = @('Показывает, откроется ли сайт и каким путём: через VPN, напрямую или закрыт. Списки не меняет.', 'Сразу, без вопросов: 6-4-y - три сайта с VPN и без него, 6-example.com-y - свой.')
     '2-1' = @('Добавляет сайт в твой список и предлагает сразу применить.', 'Одной строкой: 2-1-example.com-1-y (через VPN) или 2-1-example.com-2-y (только через VPN).')
@@ -7625,7 +7876,7 @@ $ItemNotes = @{
     '4-6' = @('На какие сетевые карты ставить защиту. Одной строкой: 4-6-a - на все.')
     '4-7' = @('1 - сказать скрипту, шифрует ли роутер DNS (сам он этого не видит).', '2 - узнавать ли адреса своих сайтов ещё и у DNS роутера или провайдера.')
     '4-8' = @('1 - скрипт управляет VPN и защитой, 2 - только защитой, а VPN другой или никакого.')
-    '4-9' = @('Ярлык на рабочем столе и запуск без вопроса Windows «Разрешить приложению...».', 'Без вопроса откроют ярлык, VPN-tools.cmd из папки программы и команда vpn, если она запускает этот файл.', 'У других программ ничего не меняется. Одной строкой: 4-9-y - включить, 4-9-n - выключить.')
+    '4-9' = @('Ярлык на рабочем столе и запуск без вопроса Windows «Разрешить приложению...».', 'Без вопроса откроют ярлык, VPN-tools.cmd из папки программы и команда vpn (4-11).', 'У других программ ничего не меняется. Одной строкой: 4-9-y - включить, 4-9-n - выключить.')
     '5-1' = @('Скачивает списки по ссылкам и применяет их.', 'VPN перезапустится на 10-60 секунд, только если его адреса изменились.')
     '5-2' = @('День и время, когда скрипт сам скачает и применит свежие списки.', 'Одной строкой: 5-2-7-23:00-y - по воскресеньям в 23:00, когда ты не за ПК.')
     '5-3' = @('Удаляет задание: списки будут обновляться только вручную (5-1).')
@@ -7642,6 +7893,7 @@ $ItemNotes = @{
     '7-10' = @('Когда пропадала связь с сервером VPN и на сколько: последние 50 раз и итог за неделю.', 'Одной строкой: 7-10-y - перейти на другой адрес того же сервера.')
     '0-8' = @('Файл hosts: свои имена для адресов, например для домашних сайтов и NAS. Открывается в Блокноте.', 'Строка в нём: 192.168.1.10  nas.example.com. Прежний файл сохраняется, кэш DNS сбрасывается сам.')
     '4-10' = @('Закрывать ли сайты «только через VPN» внутри WSL (Linux в Windows) и Docker: там правила Windows не действуют.', 'Одной строкой: 4-10-y - закрыть совсем, даже при включённом VPN, 4-10-n - не трогать.')
+    '4-11' = @('Другие скрипты и тесты смогут включать и выключать VPN: vpn on, vpn off, vpn off 10, vpn status.', 'Одной строкой: 4-11-y - включить, 4-11-n - выключить.')
 }
 
 $MenuSites = @(
@@ -7665,7 +7917,8 @@ $MenuSettings = @(
     @('7', 'DNS роутера',                              { Set-RouterMenu },                { "узнавать у него адреса своих сайтов: $(Get-SystemDnsText)" }),
     @('8', 'Режим работы',                             { Set-WorkMode },                  { Get-ModeText }),
     @('9', 'Ярлык и запуск без вопроса Windows',       { Switch-OpenTask },               { Get-OpenTaskText }),
-    @('10', 'Защита внутри WSL',                       { Switch-Wsl },                    { Get-WslText }, { (Get-GuestText) -match 'WSL' -or (Get-Settings).WslMode -eq 'close' })
+    @('10', 'Защита внутри WSL',                       { Switch-Wsl },                    { Get-WslText }, { (Get-GuestText) -match 'WSL' -or (Get-Settings).WslMode -eq 'close' }),
+    @('11', 'Команда vpn для других скриптов',         { Switch-VpnCommand },             { Get-VpnCommandText }, $VpnMode)
 )
 $MenuUpdate = @(
     @('1', 'Обновить сейчас',                          { Invoke-ApplyChanges -Download }, { 'скачать и применить' }),
@@ -7706,26 +7959,35 @@ $MenuMain = @(
 #   ЗАПУСК
 # =====================================================================
 try { Initialize-DnsServers } catch { Write-ErrDetail 'Список DNS-серверов' $_ }
+if ($VpnCommand) {
+    # vpn on, vpn off 10, vpn status... из другого скрипта: без меню и вопросов, ответ - код выхода
+    $code = 1
+    try { foreach ($x in @(Invoke-VpnCommand $VpnCommand)) { $code = [int]$x } } catch { Write-ErrDetail 'Команда vpn' $_ }
+    exit $code
+}
 if ($WatchTunnel) {
     # задание раз в 10 минут: пишет в журнал, только если что-то случилось
+    try { Clear-StaleLockdown } catch { Write-ErrDetail 'Аварийная блокировка' $_ }
     try { Resume-Pauses } catch { Write-ErrDetail 'Возврат защиты после паузы' $_ }
     try { if (Test-OutagesDue) { Update-Outages } } catch { Write-ErrDetail 'Обрывы VPN' $_ }
     try { Invoke-TunnelRetry } catch { Write-ErrDetail 'Присмотр за VPN' $_ }
     try { Update-PauseTask } catch { Write-ErrDetail 'Конец паузы' $_ }
-    exit 0
+    exit ([int]($script:ErrCount -gt 0))
 }
 if ($SyncAdapters) {
     # задание по событию «сеть подключена»: без вопросов, без вывода
     try { Clear-StaleLockdown } catch { Write-ErrDetail 'Аварийная блокировка' $_ }
     try { Invoke-AdapterAutoSync 600 } catch { Write-ErrDetail 'Синхронизация адаптеров' $_ }
     try { Sync-DnsAdapters } catch { Write-ErrDetail 'DNS на новом адаптере' $_ }
-    exit 0
+    try { Resume-Pauses } catch { Write-ErrDetail 'Возврат защиты после паузы' $_ }
+    exit ([int]($script:ErrCount -gt 0))
 }
 if ($CheckTunnel) {
     # задание при входе в Windows: без вопросов и вывода
     try { Clear-StaleLockdown } catch { Write-ErrDetail 'Аварийная блокировка' $_ }
+    try { Resume-Pauses } catch { Write-ErrDetail 'Возврат защиты после паузы' $_ }
     try { Invoke-TunnelCheck } catch { Write-ErrDetail 'Проверка VPN после входа' $_ }
-    exit 0
+    exit ([int]($script:ErrCount -gt 0))
 }
 Initialize-Dirs
 Write-Log 'INFO' "Запуск VPN-tools $Version$(if ($Auto) { ' (автообновление)' })"
@@ -7741,6 +8003,7 @@ try { Confirm-TunnelTask } catch { Write-ErrDetail 'Задание после в
 try { Resume-Pauses } catch { Write-ErrDetail 'Возврат защиты после паузы' $_ }
 try { Confirm-WatchTask } catch { Write-ErrDetail 'Задание «Присмотр за VPN»' $_ }
 if (-not $Auto) { try { Confirm-OpenTask } catch { Write-ErrDetail 'Запуск без вопроса UAC' $_ } }
+if (-not $Auto) { try { Confirm-VpnCommand } catch { Write-ErrDetail 'Команда vpn' $_ } }
 try { Convert-RouterAnswer } catch { Write-ErrDetail 'Ответ про роутер' $_ }
 if (-not $Auto) { try { Repair-Audit } catch { Write-ErrDetail 'Аудит брандмауэра' $_ } }
 if (-not $Auto) { try { Confirm-FirewallReal } catch { Write-ErrDetail 'Проверка брандмауэра' $_ } }
@@ -7755,5 +8018,7 @@ if ($Auto) {
 }
 $host.UI.RawUI.WindowTitle = "VPN-tools $Version - $PcName"
 Write-Host "  VPN-tools $Version. Нужные сайты - через VPN, остальные - напрямую. ПК: $PcName" -ForegroundColor Cyan
+if ([Environment]::OSVersion.Version.Build -lt 22000) { Write-Warn 'Это не Windows 11, а VPN-tools сделан для неё. Здесь он не проверялся, шифрованный DNS (варианты 2 и 3 в 4-2) не включится.' }
+try { $who = Get-OtherUserText; if ($who) { Write-Warn "Учётные записи разные: $who Иначе расписание, ярлык и команда vpn не заработают." } } catch { Write-ErrDetail 'Учётная запись' $_ }
 try { Invoke-OpenTaskOffer } catch { Write-ErrDetail 'Ярлык' $_ }
 Invoke-Menu 'Главное меню' $MenuMain 'main' -Main

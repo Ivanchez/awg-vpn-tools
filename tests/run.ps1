@@ -8,6 +8,8 @@ $env:ProgramFiles="$dir/pf"; $env:WINDIR="$dir/win"; New-Item -ItemType Director
 $txt=[IO.File]::ReadAllText($Src)
 $a=$txt.IndexOf('# ---------------- права администратора'); $b=$txt.IndexOf('# ---------------- вывод и журнал'); $z=$txt.LastIndexOf("#   ЗАПУСК")
 $txt=$txt.Substring(0,$a)+$txt.Substring($b,$z-$b)
+# пути Windows скрипт берёт у самой Windows - в Linux их нет, поэтому вместо этого блока папка из заглушек
+$txt=$txt -replace '(?m)^\$env:PSModulePath = [^\r\n]+','' -replace '(?s)\$Sys32 = \[Environment\]::SystemDirectory.*?\$env:PSModulePath \+= [^\r\n]+','$Sys32="$env:WINDIR/System32"'
 $txt=$txt -replace "\\'?([A-Za-z])",'\$1'
 [IO.File]::WriteAllText("$dir/s.ps1",$txt,[Text.UTF8Encoding]::new($true))
 . "$dir/s.ps1"
@@ -41,16 +43,17 @@ function Get-CimInstance { [CmdletBinding()]param($Namespace,$ClassName,$Filter)
 function Get-ProbeTarget { $null }
 function Get-NetConnectionProfile { [CmdletBinding()]param($InterfaceAlias) }
 function Get-NetIPAddress { [CmdletBinding()]param($InterfaceAlias,$AddressFamily) }
+function Find-NetRoute { [CmdletBinding()]param($RemoteIPAddress) $global:na|?{$_.Name -eq $global:defroute}|%{[pscustomobject]@{InterfaceAlias=$_.Name}} }
 function Get-GatewayAdapters { $global:na|?{$_.Name -eq $global:defroute}|%{[pscustomobject]@{Name=$_.Name;Description=$_.InterfaceDescription}} }
 $global:defroute='Ethernet 4'
 function Get-NetRoute { [CmdletBinding()]param($DestinationPrefix,$InterfaceAlias,$AddressFamily) $x=$global:na|?{$_.Name -eq $global:defroute}; if($x){[pscustomobject]@{InterfaceAlias=$x.Name;InterfaceIndex=$x.ifIndex;RouteMetric=0;InterfaceMetric=25;NextHop='10.20.0.1';DestinationPrefix='0.0.0.0/0'}} }
 # --- планировщик
 $global:tasks=@{}; $global:failTask=$false
 function New-ScheduledTaskAction { param($Execute,$Argument) [pscustomobject]@{Execute=$Execute;Arguments=$Argument} }
-function New-ScheduledTaskTrigger { param([switch]$Once,$At,[switch]$AtStartup,[switch]$AtLogOn,$RepetitionInterval) [pscustomobject]@{Kind=$(if($RepetitionInterval){'hour'}elseif($Once){'once'}elseif($AtStartup){'boot'}else{'logon'});At=$At;Delay=''} }
+function New-ScheduledTaskTrigger { param([switch]$Once,$At,[switch]$AtStartup,[switch]$AtLogOn,$RepetitionInterval) [pscustomobject]@{Kind=$(if($RepetitionInterval){'hour'}elseif($Once){'once'}elseif($AtStartup){'boot'}else{'logon'});At=$At;Delay='';EndBoundary=''} }
 function New-ScheduledTaskPrincipal { param($UserId,$LogonType,$RunLevel) [pscustomobject]@{UserId=$UserId} }
-function New-ScheduledTaskSettingsSet { param([switch]$StartWhenAvailable,[switch]$AllowStartIfOnBatteries,[switch]$DontStopIfGoingOnBatteries,[switch]$DontStopOnIdleEnd,$MultipleInstances,$ExecutionTimeLimit,$Priority) 1 }
-function Register-ScheduledTask { [CmdletBinding()]param($TaskPath,$TaskName,$Action,$Trigger,$Principal,$Settings,$Description,[switch]$Force) if($global:failTask){throw 'запрещено'}; $global:ops+="task+ $TaskName"; $global:tasks[$TaskName]=[pscustomobject]@{TaskName=$TaskName;Actions=@($Action);Triggers=$Trigger;Principal=$Principal}; 1 }
+function New-ScheduledTaskSettingsSet { param([switch]$StartWhenAvailable,[switch]$AllowStartIfOnBatteries,[switch]$DontStopIfGoingOnBatteries,[switch]$DontStopOnIdleEnd,$MultipleInstances,$ExecutionTimeLimit,$Priority) [pscustomobject]@{ExecutionTimeLimit=$ExecutionTimeLimit;AllowStartIfOnBatteries=[bool]$AllowStartIfOnBatteries;MultipleInstances="$MultipleInstances"} }
+function Register-ScheduledTask { [CmdletBinding()]param($TaskPath,$TaskName,$Action,$Trigger,$Principal,$Settings,$Description,[switch]$Force) if($global:failTask){throw 'запрещено'}; $global:ops+="task+ $TaskName"; $global:tasks[$TaskName]=[pscustomobject]@{TaskName=$TaskName;Actions=@($Action);Triggers=$Trigger;Principal=$Principal;Settings=$Settings;Description=$Description}; 1 }
 function Unregister-ScheduledTask { [CmdletBinding()]param($TaskPath,$TaskName,[switch]$Confirm) $global:ops+="task- $TaskName"; $global:tasks.Remove($TaskName) }
 function Get-ScheduledTask { [CmdletBinding()]param($TaskPath,$TaskName) $global:tasks[$TaskName] }
 function Get-CimClass { [CmdletBinding()]param($Namespace,$ClassName) 1 }
