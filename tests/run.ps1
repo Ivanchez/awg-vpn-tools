@@ -15,7 +15,8 @@ $txt=$txt -replace "\\'?([A-Za-z])",'\$1'
 . "$dir/s.ps1"
 $AwgExe="$dir/pf/AmneziaWG/amneziawg.exe"; $LogDir="$dir/logs"; $LogFile="$dir/logs/l.log"
 New-Item -ItemType Directory $SecureDir,$ImportDir -Force|Out-Null
-$LockName="Global\vt-"+[guid]::NewGuid().ToString('N')
+$LockName="Global\vt-"+[guid]::NewGuid().ToString('N'); $StateLockName="$LockName-s"; $VpnQueueName="$LockName-v"
+function New-Lock($n){ [Threading.Mutex]::new($false,$n) }      # прав у замка в Linux не бывает
 $global:screen=[Collections.Generic.List[string]]::new()
 function Write-Host { param([Parameter(Position=0)]$Object='',$ForegroundColor,$BackgroundColor,[switch]$NoNewline) $global:screen.Add("$Object") }
 $global:answers=[Collections.Queue]::new()
